@@ -369,6 +369,8 @@ pub struct UpdateAiProviderConfigRequest {
     pub endpoint_mode: String,
     pub base_url: String,
     pub enabled: bool,
+    /// `chatgpt_oauth` switches OpenAI to "Sign in with ChatGPT"; omitted keeps the current scheme.
+    pub auth_scheme: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

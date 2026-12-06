@@ -1,6 +1,6 @@
 use crate::ai::{
-    AiError, AiErrorCode, AiResolvedRequest, AiRuntime, AiStreamEvent, AiTextRequest, ModelProfile,
-    ProviderConfig,
+    chatgpt_auth, AiError, AiErrorCode, AiResolvedRequest, AiRuntime, AiStreamEvent, AiTextRequest,
+    AuthScheme, ModelProfile, ProviderConfig,
 };
 use crate::database::UserSettingsRow;
 use crate::keychain;
@@ -86,13 +86,18 @@ async fn resolve_ai_request(
     }
     let model_profile =
         ModelProfile::try_from(profile_row).map_err(|e| translate_error("API_ERROR", e))?;
-    let api_key =
+    let api_key = if provider_config.auth_scheme == AuthScheme::ChatGptOAuth {
+        chatgpt_auth::access_token(crate::utils::streaming::anthropic_http_client())
+            .await
+            .map_err(map_ai_error)?
+    } else {
         keychain::resolve_ai_api_key(&provider_config, &settings.api_key).ok_or_else(|| {
             translate_error(
                 "INVALID_API_KEY",
                 "API key is not configured for the selected provider.",
             )
-        })?;
+        })?
+    };
 
     let max_output_tokens = model_profile.max_output_tokens;
     Ok(AiResolvedRequest {
