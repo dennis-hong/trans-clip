@@ -3,13 +3,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { useSettingsStore, useUpdateStore } from "@/store";
 import { ApiKeyInput } from "./ApiKeyInput";
+import { ChatGptLogin } from "./ChatGptLogin";
 import { Badge, Button, Icon, Segmented, Select, Slider, Spinner, Switch } from "@/components/common";
 import {
   CUSTOM_ENDPOINT_API_KEY_ACCOUNT,
   DEFAULT_MODEL_PROFILE_ID,
+  PROVIDER_DEFAULT_AUTH_SCHEMES,
   PROVIDER_DEFAULT_ENDPOINTS,
   formatModelProfileOption,
   providerLabel,
+  usesChatGptLogin,
 } from "@/types";
 import type {
   AiModelProfile,
@@ -18,6 +21,13 @@ import type {
   PermissionStatus,
   ProviderKind,
 } from "@/types";
+
+/** How a provider connects: its endpoint mode, or OpenAI's ChatGPT sign-in. */
+type ProviderConnection = EndpointMode | "chatgpt";
+
+function providerConnection(provider: AiProviderConfig): ProviderConnection {
+  return usesChatGptLogin(provider) ? "chatgpt" : provider.endpointMode;
+}
 
 function providerKeyAccount(provider: AiProviderConfig) {
   return provider.endpointMode === "custom"
@@ -39,6 +49,8 @@ export function SettingsPanel() {
     isLoading,
     error,
     aiApiKeyStatus,
+    chatgptStatus,
+    fetchChatgptStatus,
   } = useSettingsStore();
   const {
     currentVersion,
@@ -93,9 +105,10 @@ export function SettingsPanel() {
   useEffect(() => {
     fetchSettings();
     fetchApiKeyStatus();
+    void fetchChatgptStatus();
     checkAccessibilityStatus();
     void initCurrentVersion();
-  }, [fetchSettings, fetchApiKeyStatus, initCurrentVersion]);
+  }, [fetchSettings, fetchApiKeyStatus, fetchChatgptStatus, initCurrentVersion]);
 
   useEffect(() => {
     if (!settings) {
@@ -133,11 +146,12 @@ export function SettingsPanel() {
     });
   };
 
-  const handleProviderEndpointModeChange = (providerId: string, endpointMode: EndpointMode) => {
+  const handleProviderConnectionChange = (providerId: string, connection: ProviderConnection) => {
     const provider = settings?.aiProviderConfigs.find((item) => item.id === providerId);
     if (!provider) {
       return;
     }
+    const endpointMode: EndpointMode = connection === "custom" ? "custom" : "public";
     const baseUrl = endpointMode === "public"
       ? PROVIDER_DEFAULT_ENDPOINTS[provider.providerKind]
       : providerBaseUrls[providerId] || provider.baseUrl;
@@ -147,6 +161,9 @@ export function SettingsPanel() {
       endpointMode,
       baseUrl,
       enabled: provider.enabled,
+      authScheme: connection === "chatgpt"
+        ? "chatgpt_oauth"
+        : PROVIDER_DEFAULT_AUTH_SCHEMES[provider.providerKind],
     });
   };
 
@@ -293,7 +310,11 @@ export function SettingsPanel() {
   const customKeyReady = aiApiKeyStatus[CUSTOM_ENDPOINT_API_KEY_ACCOUNT]?.exists ?? false;
   let preferredConnectionLabel = "선택 필요";
   if (preferredProvider) {
-    preferredConnectionLabel = preferredProvider.endpointMode === "custom" ? "Gateway" : "Public API";
+    preferredConnectionLabel = {
+      chatgpt: "ChatGPT 로그인",
+      custom: "Gateway",
+      public: "Public API",
+    }[providerConnection(preferredProvider)];
   }
 
   return (
@@ -374,6 +395,21 @@ export function SettingsPanel() {
             }
           >
             {settings.aiProviderConfigs.map((provider) => {
+              if (usesChatGptLogin(provider)) {
+                const signedIn = chatgptStatus?.signedIn ?? false;
+                return (
+                  <SettingsRow
+                    key={provider.id}
+                    title={providerLabel(provider.providerKind)}
+                    description={chatgptStatus?.email ?? "ChatGPT 계정"}
+                  >
+                    <Badge tone="accent">ChatGPT</Badge>
+                    <Badge tone={signedIn ? "green" : "orange"} icon={signedIn ? "check" : undefined}>
+                      {signedIn ? "로그인됨" : "로그인 필요"}
+                    </Badge>
+                  </SettingsRow>
+                );
+              }
               const account = providerKeyAccount(provider);
               const hasKey = aiApiKeyStatus[account]?.exists ?? false;
               return (
@@ -549,54 +585,67 @@ export function SettingsPanel() {
 
               {settings.aiProviderConfigs.map((provider) => {
                 const publicAccount = `provider:${provider.id}`;
+                const connection = providerConnection(provider);
+                const connectionOptions: { value: ProviderConnection; label: string }[] = [
+                  { value: "public", label: "Public" },
+                  { value: "custom", label: "Gateway" },
+                ];
+                if (provider.providerKind === "openai") {
+                  connectionOptions.push({ value: "chatgpt", label: "ChatGPT" });
+                }
                 return (
                   <div key={provider.id} className="form-group">
                     <SettingsRow
                       title={providerLabel(provider.providerKind)}
-                      description={provider.endpointMode === "custom" ? "Gateway URL 사용" : "Public API 사용"}
+                      description={{
+                        chatgpt: "ChatGPT 로그인 사용 (API 키 불필요)",
+                        custom: "Gateway URL 사용",
+                        public: "Public API 사용",
+                      }[connection]}
                     >
-                      <Segmented<EndpointMode>
+                      <Segmented<ProviderConnection>
                         ariaLabel={`${providerLabel(provider.providerKind)} 연결 방식`}
-                        value={provider.endpointMode}
+                        value={connection}
                         disabled={isLoading}
-                        options={[
-                          { value: "public", label: "Public" },
-                          { value: "custom", label: "Gateway" },
-                        ]}
-                        onChange={(mode) => handleProviderEndpointModeChange(provider.id, mode)}
+                        options={connectionOptions}
+                        onChange={(mode) => handleProviderConnectionChange(provider.id, mode)}
                       />
                     </SettingsRow>
 
-                    <div className="form-row">
-                      <input
-                        type="url"
-                        aria-label={`${providerLabel(provider.providerKind)} 엔드포인트 URL`}
-                        value={providerBaseUrls[provider.id] ?? provider.baseUrl}
-                        onChange={(e) => setProviderBaseUrls((current) => ({
-                          ...current,
-                          [provider.id]: e.target.value,
-                        }))}
-                        onBlur={() => handleProviderBaseUrlSave(provider.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.currentTarget.blur();
-                          }
-                        }}
-                        placeholder={PROVIDER_DEFAULT_ENDPOINTS[provider.providerKind]}
-                        className="field field-sm min-w-0 flex-1"
-                        disabled={isLoading || provider.endpointMode === "public"}
-                      />
-                      <Button
-                        size="sm"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => handleProviderBaseUrlReset(provider.id, provider.providerKind)}
-                        disabled={isLoading || provider.endpointMode === "public"}
-                      >
-                        기본값
-                      </Button>
-                    </div>
+                    {connection === "chatgpt" ? (
+                      <ChatGptLogin />
+                    ) : (
+                      <div className="form-row">
+                        <input
+                          type="url"
+                          aria-label={`${providerLabel(provider.providerKind)} 엔드포인트 URL`}
+                          value={providerBaseUrls[provider.id] ?? provider.baseUrl}
+                          onChange={(e) => setProviderBaseUrls((current) => ({
+                            ...current,
+                            [provider.id]: e.target.value,
+                          }))}
+                          onBlur={() => handleProviderBaseUrlSave(provider.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          placeholder={PROVIDER_DEFAULT_ENDPOINTS[provider.providerKind]}
+                          className="field field-sm min-w-0 flex-1"
+                          disabled={isLoading || provider.endpointMode === "public"}
+                        />
+                        <Button
+                          size="sm"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleProviderBaseUrlReset(provider.id, provider.providerKind)}
+                          disabled={isLoading || provider.endpointMode === "public"}
+                        >
+                          기본값
+                        </Button>
+                      </div>
+                    )}
 
-                    {provider.endpointMode === "public" && (
+                    {connection === "public" && (
                       <div className="form-row">
                         <ApiKeyInput
                           account={publicAccount}

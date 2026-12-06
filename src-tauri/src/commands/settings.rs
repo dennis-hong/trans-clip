@@ -1,5 +1,6 @@
 use crate::ai::{
-    normalize_provider_base_url, EndpointMode, ProviderKind, CUSTOM_ENDPOINT_API_KEY_ACCOUNT,
+    chatgpt_auth, normalize_provider_base_url, AuthScheme, EndpointMode, ProviderKind,
+    CUSTOM_ENDPOINT_API_KEY_ACCOUNT,
 };
 use crate::database::AiModelProfileRow;
 use crate::keychain;
@@ -118,24 +119,84 @@ pub async fn update_ai_provider_config(
         .ok_or_else(|| "Provider config not found".to_string())?;
     let provider_kind = ProviderKind::from_db_value(&provider.provider_kind)
         .ok_or_else(|| "Invalid provider kind".to_string())?;
-    let endpoint_mode = EndpointMode::from_db_value(&request.endpoint_mode)
-        .ok_or_else(|| "Invalid endpoint mode".to_string())?;
-    let base_url = if endpoint_mode == EndpointMode::Public {
-        provider_kind.default_base_url().to_string()
+    let auth_scheme = resolve_auth_scheme(
+        provider_kind,
+        request.auth_scheme.as_deref(),
+        &provider.auth_scheme,
+    )?;
+    let (endpoint_mode, base_url) = if auth_scheme == AuthScheme::ChatGptOAuth {
+        // ChatGPT sign-in always talks to the public OpenAI API.
+        (
+            EndpointMode::Public,
+            provider_kind.default_base_url().to_string(),
+        )
     } else {
-        normalize_provider_base_url(provider_kind, &request.base_url)?
+        let endpoint_mode = EndpointMode::from_db_value(&request.endpoint_mode)
+            .ok_or_else(|| "Invalid endpoint mode".to_string())?;
+        let base_url = if endpoint_mode == EndpointMode::Public {
+            provider_kind.default_base_url().to_string()
+        } else {
+            normalize_provider_base_url(provider_kind, &request.base_url)?
+        };
+        (endpoint_mode, base_url)
     };
 
     db.update_ai_provider_config(
         &request.id,
         endpoint_mode.as_db_value(),
         &base_url,
+        auth_scheme.as_db_value(),
         request.enabled,
     )
     .await
     .map_err(|e| e.to_string())?;
 
     load_settings_response(&state).await
+}
+
+/// Picks the provider's auth scheme: ChatGPT sign-in is OpenAI-only, and any other
+/// requested value falls back to the provider's API-key scheme.
+fn resolve_auth_scheme(
+    provider_kind: ProviderKind,
+    requested: Option<&str>,
+    current: &str,
+) -> Result<AuthScheme, String> {
+    let requested = match requested {
+        Some(value) => {
+            AuthScheme::from_db_value(value).ok_or_else(|| "Invalid auth scheme".to_string())?
+        }
+        None => AuthScheme::from_db_value(current).unwrap_or(provider_kind.default_auth_scheme()),
+    };
+    if requested == AuthScheme::ChatGptOAuth {
+        if provider_kind != ProviderKind::OpenAi {
+            return Err("ChatGPT login is only available for OpenAI".to_string());
+        }
+        return Ok(requested);
+    }
+    Ok(provider_kind.default_auth_scheme())
+}
+
+#[tauri::command]
+pub async fn get_chatgpt_status() -> Result<chatgpt_auth::ChatGptStatus, String> {
+    chatgpt_auth::status()
+}
+
+/// Opens the browser for "Sign in with ChatGPT" and waits for the result.
+#[tauri::command]
+pub async fn chatgpt_login() -> Result<chatgpt_auth::ChatGptStatus, String> {
+    chatgpt_auth::login(crate::utils::streaming::anthropic_http_client().clone()).await
+}
+
+#[tauri::command]
+pub async fn cancel_chatgpt_login() -> Result<(), String> {
+    chatgpt_auth::cancel_login();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn chatgpt_logout() -> Result<chatgpt_auth::ChatGptStatus, String> {
+    chatgpt_auth::logout(crate::utils::streaming::anthropic_http_client()).await?;
+    chatgpt_auth::status()
 }
 
 #[tauri::command]
@@ -415,4 +476,39 @@ pub async fn delete_api_key(state: State<'_, AppState>) -> Result<DeleteResponse
         success: true,
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_auth_scheme;
+    use crate::ai::{AuthScheme, ProviderKind};
+
+    #[test]
+    fn chatgpt_login_is_openai_only() {
+        assert_eq!(
+            resolve_auth_scheme(ProviderKind::OpenAi, Some("chatgpt_oauth"), "bearer"),
+            Ok(AuthScheme::ChatGptOAuth)
+        );
+        assert!(
+            resolve_auth_scheme(ProviderKind::Anthropic, Some("chatgpt_oauth"), "x_api_key")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn omitted_scheme_keeps_current_and_others_fall_back_to_api_key() {
+        assert_eq!(
+            resolve_auth_scheme(ProviderKind::OpenAi, None, "chatgpt_oauth"),
+            Ok(AuthScheme::ChatGptOAuth)
+        );
+        assert_eq!(
+            resolve_auth_scheme(ProviderKind::OpenAi, Some("bearer"), "chatgpt_oauth"),
+            Ok(AuthScheme::Bearer)
+        );
+        assert_eq!(
+            resolve_auth_scheme(ProviderKind::Google, Some("x_api_key"), "x_goog_api_key"),
+            Ok(AuthScheme::XGoogApiKey)
+        );
+        assert!(resolve_auth_scheme(ProviderKind::OpenAi, Some("nope"), "bearer").is_err());
+    }
 }

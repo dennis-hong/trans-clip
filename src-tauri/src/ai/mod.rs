@@ -1,4 +1,6 @@
 mod anthropic;
+pub mod chatgpt_auth;
+mod openai_chatgpt;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -136,6 +138,8 @@ pub enum AuthScheme {
     Bearer,
     XApiKey,
     XGoogApiKey,
+    /// OpenAI "Sign in with ChatGPT": no API key, a ChatGPT OAuth access token instead.
+    ChatGptOAuth,
 }
 
 impl AuthScheme {
@@ -144,6 +148,7 @@ impl AuthScheme {
             Self::Bearer => "bearer",
             Self::XApiKey => "x_api_key",
             Self::XGoogApiKey => "x_goog_api_key",
+            Self::ChatGptOAuth => "chatgpt_oauth",
         }
     }
 
@@ -152,6 +157,7 @@ impl AuthScheme {
             "bearer" => Some(Self::Bearer),
             "x_api_key" => Some(Self::XApiKey),
             "x_goog_api_key" => Some(Self::XGoogApiKey),
+            "chatgpt_oauth" => Some(Self::ChatGptOAuth),
             _ => None,
         }
     }
@@ -296,6 +302,10 @@ impl Default for AiRuntime {
 
 impl AiRuntime {
     pub async fn complete(&self, resolved: AiResolvedRequest) -> Result<AiTextResponse, AiError> {
+        if resolved.provider_config.auth_scheme == AuthScheme::ChatGptOAuth {
+            return openai_chatgpt::complete(&self.http, resolved).await;
+        }
+
         if let Some(tuning) = anthropic::latency_tuning(
             resolved.provider_config.provider_kind,
             &resolved.model_profile.model_id,
@@ -347,6 +357,10 @@ impl AiRuntime {
                 AiErrorCode::UnsupportedModel,
                 "selected model profile does not support streaming",
             ));
+        }
+
+        if resolved.provider_config.auth_scheme == AuthScheme::ChatGptOAuth {
+            return openai_chatgpt::stream(&self.http, resolved, on_event).await;
         }
 
         if let Some(tuning) = anthropic::latency_tuning(

@@ -1315,17 +1315,20 @@ impl Database {
         id: &str,
         endpoint_mode: &str,
         base_url: &str,
+        auth_scheme: &str,
         enabled: bool,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
             UPDATE ai_provider_configs
-            SET endpoint_mode = ?, base_url = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP
+            SET endpoint_mode = ?, base_url = ?, auth_scheme = ?, enabled = ?,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
             "#,
         )
         .bind(endpoint_mode)
         .bind(base_url)
+        .bind(auth_scheme)
         .bind(if enabled { 1 } else { 0 })
         .bind(id)
         .execute(&self.pool)

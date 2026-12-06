@@ -78,6 +78,14 @@ export type ModelProfileId = string;
 export type PopupPosition = "cursor" | "center" | "top-right";
 export type ProviderKind = "anthropic" | "openai" | "google";
 export type EndpointMode = "public" | "custom";
+/** `chatgpt_oauth` = OpenAI "Sign in with ChatGPT" (no API key). */
+export type AuthScheme = "bearer" | "x_api_key" | "x_goog_api_key" | "chatgpt_oauth";
+
+export interface ChatGptStatus {
+  signedIn: boolean;
+  expired: boolean;
+  email?: string | null;
+}
 
 export interface AiProviderConfig {
   id: string;
@@ -85,7 +93,7 @@ export interface AiProviderConfig {
   providerKind: ProviderKind;
   endpointMode: EndpointMode;
   baseUrl: string;
-  authScheme: "bearer" | "x_api_key" | "x_goog_api_key";
+  authScheme: AuthScheme;
   enabled: boolean;
 }
 
@@ -105,6 +113,16 @@ export interface AiModelProfile {
  */
 export const DEFAULT_MODEL_PROFILE_ID = "anthropic:claude-haiku-5-5";
 export const CUSTOM_ENDPOINT_API_KEY_ACCOUNT = "custom-endpoint";
+
+export const PROVIDER_DEFAULT_AUTH_SCHEMES: Record<ProviderKind, AuthScheme> = {
+  anthropic: "x_api_key",
+  openai: "bearer",
+  google: "x_goog_api_key",
+};
+
+export function usesChatGptLogin(provider: Pick<AiProviderConfig, "authScheme">) {
+  return provider.authScheme === "chatgpt_oauth";
+}
 
 export const PROVIDER_DEFAULT_ENDPOINTS: Record<ProviderKind, string> = {
   anthropic: "https://api.anthropic.com/v1",
