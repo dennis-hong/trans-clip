@@ -117,7 +117,7 @@ export function TranslationPopup({
     }
   }, [fullText, streamedText, onClose]);
 
-  // Handle keyboard shortcuts (ESC to close, Cmd/Ctrl+Enter to replace)
+  // Handle keyboard shortcuts (ESC to close, Cmd/Ctrl+Enter to replace, Cmd/Ctrl+Shift+C to copy)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -128,12 +128,23 @@ export function TranslationPopup({
         if (!isStreaming && (fullText || streamedText)) {
           handleReplace();
         }
+      } else if (
+        // e.code: e.key is "ㅊ" under the Korean input source
+        e.code === "KeyC" &&
+        e.shiftKey &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        if (!isStreaming && (fullText || streamedText)) {
+          handleCopy();
+        }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, isStreaming, fullText, streamedText, handleReplace]);
+  }, [onClose, isStreaming, fullText, streamedText, handleReplace, handleCopy]);
 
   const handleRetranslate = useCallback(() => {
     if (editableText.trim()) {
@@ -373,8 +384,15 @@ export function TranslationPopup({
           >
             {isSaved ? "저장됨!" : "메모로 저장"}
           </Button>
-          <Button onClick={handleCopy} disabled={isStreaming || !hasResult}>
+          <Button
+            onClick={handleCopy}
+            disabled={isStreaming || !hasResult}
+            title="복사 (⌘+Shift+C)"
+          >
             복사
+            <span className="text-micro font-medium opacity-70" aria-hidden="true">
+              ⌘⇧C
+            </span>
           </Button>
           <Button
             variant="primary"
