@@ -94,15 +94,67 @@ async function openAdvanced() {
   fireEvent.click(await screen.findByRole("button", { name: /고급 설정/ }));
 }
 
-describe("SettingsPanel ChatGPT connection", () => {
+describe("SettingsPanel", () => {
   beforeEach(() => {
     invokeMock.mockReset();
     useSettingsStore.setState({
       settings: null,
+      aiApiKeyStatus: {},
       chatgptStatus: null,
       isChatgptLoginPending: false,
       chatgptError: null,
     });
+  });
+
+  it("keeps long model names available on the selector and labels the controls", async () => {
+    const settings = makeSettings("bearer");
+    const name = "LongModelName".repeat(12);
+    settings.aiModelProfiles[0].displayName = name;
+    mockBackend(settings);
+    render(<SettingsPanel />);
+    const model = await screen.findByRole("combobox", { name: "기본 모델" });
+    expect(model.title).toContain(name);
+    expect(screen.getByRole("heading", { name: "서비스 연결 상태" })).toBeInTheDocument();
+    expect(screen.getAllByRole("slider")).toHaveLength(3);
+  });
+
+  it("opens at the first key, hides public URLs and restores focus and scroll on Escape", async () => {
+    mockBackend(makeSettings("bearer"));
+    const { container } = render(<SettingsPanel />);
+    const opener = await screen.findByRole("button", { name: /고급 설정/ });
+    const scroller = container.firstElementChild!;
+    scroller.scrollTop = 51;
+    fireEvent.click(opener);
+    const first = screen.getByLabelText("Anthropic API 키");
+    expect(first).toHaveFocus();
+    expect(screen.queryByLabelText(/엔드포인트 URL/)).toBeNull();
+    scroller.scrollTop = 510;
+    fireEvent.keyDown(first, { key: "Escape" });
+    expect(opener).toHaveFocus();
+    expect(opener).toHaveAttribute("aria-expanded", "false");
+    expect(scroller.scrollTop).toBe(51);
+    expect(screen.queryByLabelText("Anthropic API 키")).toBeNull();
+  });
+
+  it("links a missing key to its service and returns to the same button on collapse", async () => {
+    mockBackend(makeSettings("bearer"));
+    render(<SettingsPanel />);
+    const opener = await screen.findByRole("button", { name: "OpenAI API 키 설정" });
+    fireEvent.click(opener);
+    expect(screen.getByLabelText("OpenAI API 키")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "접기" }));
+    expect(opener).toHaveFocus();
+  });
+
+  it("shows an editable URL only for Gateway and links to the shared key", async () => {
+    const settings = makeSettings("bearer");
+    settings.aiProviderConfigs[1].endpointMode = "custom";
+    mockBackend(settings);
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "OpenAI API 키 설정" }));
+    expect(screen.getByLabelText("Gateway 공통 API 키")).toHaveFocus();
+    expect(screen.getByLabelText("OpenAI 엔드포인트 URL")).toBeEnabled();
+    expect(screen.queryByLabelText("Anthropic 엔드포인트 URL")).toBeNull();
   });
 
   it("offers ChatGPT sign-in for OpenAI only", async () => {

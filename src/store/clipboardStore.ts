@@ -9,6 +9,7 @@ import type {
 } from "@/types";
 
 let latestFetchRequestId = 0;
+const HISTORY_PAGE_SIZE = 50;
 
 interface ClipboardStore {
   items: ClipboardItem[];
@@ -16,6 +17,8 @@ interface ClipboardStore {
   hasMore: boolean;
   isLoading: boolean;
   error: string | null;
+  historyQuery: string;
+  historyError: "refresh" | "more" | null;
 
   // Actions
   fetchHistory: (options?: {
@@ -23,6 +26,8 @@ interface ClipboardStore {
     offset?: number;
     searchQuery?: string;
   }) => Promise<void>;
+  refreshHistory: () => Promise<void>;
+  loadMoreHistory: () => Promise<void>;
   deleteItem: (id: string) => Promise<boolean>;
   clearAll: () => Promise<boolean>;
   togglePin: (id: string) => Promise<boolean>;
@@ -32,21 +37,44 @@ interface ClipboardStore {
   clearError: () => void;
 }
 
-export const useClipboardStore = create<ClipboardStore>((set) => ({
+export const useClipboardStore = create<ClipboardStore>((set, get) => ({
   items: [],
   total: 0,
   hasMore: false,
   isLoading: false,
   error: null,
+  historyQuery: "",
+  historyError: null,
+
+  // Refresh all loaded pages so clipboard events do not collapse an expanded list.
+  refreshHistory: () => {
+    const { items, historyQuery, fetchHistory } = get();
+    const pageCount = Math.max(1, Math.ceil(items.length / HISTORY_PAGE_SIZE));
+    return fetchHistory({ searchQuery: historyQuery || undefined, limit: pageCount * HISTORY_PAGE_SIZE });
+  },
+
+  loadMoreHistory: async () => {
+    const { isLoading, hasMore, items, historyQuery, fetchHistory } = get();
+    if (isLoading || !hasMore) return;
+    await fetchHistory({ offset: items.length, searchQuery: historyQuery || undefined });
+  },
 
   fetchHistory: async (options = {}) => {
     const requestId = ++latestFetchRequestId;
-    set({ isLoading: true, error: null });
+    const historyQuery = options.searchQuery ?? "";
+    // A refresh can reuse its cards, but another query must not inherit their shortcuts.
+    set((state) => ({
+      ...(state.historyQuery === historyQuery ? {} : { items: [], total: 0, hasMore: false }),
+      historyQuery,
+      isLoading: true,
+      historyError: null,
+      error: null,
+    }));
     try {
       const response = await invoke<ClipboardHistoryResponse>(
         "get_clipboard_history",
         {
-          limit: options.limit ?? 50,
+          limit: options.limit ?? HISTORY_PAGE_SIZE,
           offset: options.offset ?? 0,
           searchQuery: options.searchQuery,
         }
@@ -56,37 +84,28 @@ export const useClipboardStore = create<ClipboardStore>((set) => ({
         return;
       }
 
-      if (options.offset && options.offset > 0) {
-        // Append to existing items for pagination
-        set((state) => {
-          if (requestId !== latestFetchRequestId) {
-            return state;
-          }
-
-          return {
-            items: [...state.items, ...response.items],
-            total: response.total,
-            hasMore: response.hasMore,
-            isLoading: false,
-          };
-        });
-      } else {
-        // Replace items for fresh fetch
-        set({
-          items: response.items,
-          total: response.total,
-          hasMore: response.hasMore,
-          isLoading: false,
-        });
+      // A new clipboard entry can shift the page boundary during a request.
+      const existing = options.offset ? get().items : [];
+      const rows = new Map(existing.map((item) => [item.id, item]));
+      for (const item of response.items) rows.set(item.id, item);
+      if (options.offset && !response.hasMore && rows.size !== response.total) {
+        // An insertion or deletion shifted the last page. Reconcile from the start
+        // before reporting a complete list, even if no change event arrived.
+        await get().fetchHistory({ searchQuery: options.searchQuery, limit: response.total || HISTORY_PAGE_SIZE });
+        return;
       }
+      set({
+        items: [...rows.values()],
+        total: response.total,
+        hasMore: response.hasMore,
+        isLoading: false,
+      });
     } catch (error) {
       if (requestId !== latestFetchRequestId) {
         return;
       }
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
+      const message = error instanceof Error ? error.message : String(error);
+      set({ historyError: options.offset ? "more" : "refresh", error: message, isLoading: false });
     }
   },
 

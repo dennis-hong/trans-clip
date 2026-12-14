@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { useSettingsStore, useUpdateStore } from "@/store";
@@ -76,11 +76,17 @@ export function SettingsPanel() {
   const [editModelProviderId, setEditModelProviderId] = useState("");
   const [editModelDisplayName, setEditModelDisplayName] = useState("");
   const [editModelId, setEditModelId] = useState("");
-  const [isAiAdvancedOpen, setIsAiAdvancedOpen] = useState(false);
+  const [advanced, setAdvanced] = useState<{ account?: string } | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const advancedPanel = useRef<HTMLDivElement>(null);
+  const keyGroup = useRef<HTMLDivElement>(null);
+  const advancedToggle = useRef<HTMLButtonElement>(null);
+  const returnTo = useRef<{ opener: HTMLButtonElement; top: number } | null>(null);
   const accessibilityCheckTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       if (accessibilityCheckTimeoutRef.current) {
@@ -88,6 +94,33 @@ export function SettingsPanel() {
       }
     };
   }, []);
+
+  const openAdvanced = (opener: HTMLButtonElement, account?: string) => {
+    returnTo.current = { opener, top: scroller.current?.scrollTop ?? 0 };
+    setAdvanced({ account });
+  };
+
+  useLayoutEffect(() => {
+    if (!advanced) {
+      const saved = returnTo.current;
+      if (saved && scroller.current) {
+        scroller.current.scrollTop = saved.top;
+        const opener = saved.opener.isConnected ? saved.opener : advancedToggle.current;
+        opener?.focus({ preventScroll: true });
+        returnTo.current = null;
+      }
+      return;
+    }
+
+    const panel = advancedPanel.current;
+    if (!panel) return;
+    panel.scrollIntoView?.({ block: "start" });
+    const group = keyGroup.current ?? panel;
+    const control = group.querySelector<HTMLInputElement>("[data-api-key]")
+      ?? group.querySelector<HTMLElement>("input[type='url'], button[aria-pressed='true']");
+    control?.focus({ preventScroll: true });
+    control?.scrollIntoView?.({ block: "nearest" });
+  }, [advanced]);
 
   const checkAccessibilityStatus = async (): Promise<boolean> => {
     try {
@@ -318,16 +351,28 @@ export function SettingsPanel() {
   }
 
   return (
-    <div className="scroll-fade-y h-full overflow-y-auto px-5 pb-6 pt-4">
+    <div
+      ref={scroller}
+      className="settings-panel scroll-fade-y h-full overflow-y-auto px-5 pb-6 pt-4"
+      onKeyDown={(event) => {
+        if (advanced && event.key === "Escape" && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.stopPropagation();
+          setAdvanced(null);
+        }
+      }}
+    >
       <div className="mx-auto grid max-w-[1120px] grid-cols-1 items-start gap-x-6 gap-y-5 md:grid-cols-2">
         {/* Column 1 — AI */}
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-5">
           <SettingsSection title="AI 모델">
-            <SettingsRow title="기본 모델" description="번역과 글 다듬기에 사용합니다.">
+            <SettingsRow wideControl title="기본 모델" description="번역과 글 다듬기에 사용합니다.">
               <Select
                 aria-label="기본 모델"
                 block
-                wrapperClassName="w-[270px]"
+                title={preferredModel && formatModelProfileOption(
+                  preferredModel, settings.aiProviderConfigs, preferredModelId
+                )}
                 value={preferredModelId}
                 onChange={(e) => handleModelChange(e.target.value)}
                 disabled={isLoading}
@@ -344,7 +389,7 @@ export function SettingsPanel() {
               </Select>
             </SettingsRow>
 
-            <SettingsRow title="Provider">
+            <SettingsRow title="제공사">
               <span className="text-body text-label-2">
                 {preferredProvider ? providerLabel(preferredProvider.providerKind) : "선택 필요"}
               </span>
@@ -358,14 +403,15 @@ export function SettingsPanel() {
 
             <button
               type="button"
-              onClick={() => setIsAiAdvancedOpen((open) => !open)}
-              aria-expanded={isAiAdvancedOpen}
+              ref={advancedToggle}
+              onClick={(event) => advanced ? setAdvanced(null) : openAdvanced(event.currentTarget)}
+              aria-expanded={advanced !== null}
               className="form-row w-full text-left transition-colors hover:bg-fill"
             >
               <div className="min-w-0 flex-1">
                 <div className="text-body text-label">고급 설정</div>
-                <p className="mt-0.5 text-caption text-label-3">
-                  Provider 연결, API 키, 모델 목록을 직접 관리합니다.
+                <p className="mt-0.5 text-caption text-label-2">
+                  연결 방식과 API 키, 모델 목록을 관리합니다.
                 </p>
               </div>
               <Icon
@@ -373,14 +419,14 @@ export function SettingsPanel() {
                 size={15}
                 strokeWidth={2}
                 className={`shrink-0 text-label-3 transition-transform duration-200 ${
-                  isAiAdvancedOpen ? "rotate-180" : ""
+                  advanced ? "rotate-180" : ""
                 }`}
               />
             </button>
           </SettingsSection>
 
           <SettingsSection
-            title="Provider 상태"
+            title="서비스 연결 상태"
             footer={
               <>
                 {activeGatewayProviders.length > 0 && (
@@ -421,9 +467,18 @@ export function SettingsPanel() {
                   <Badge tone={provider.endpointMode === "custom" ? "accent" : undefined}>
                     {provider.endpointMode === "custom" ? "Gateway" : "Public"}
                   </Badge>
-                  <Badge tone={hasKey ? "green" : "orange"} icon={hasKey ? "check" : undefined}>
-                    {hasKey ? "Key 저장됨" : "Key 필요"}
-                  </Badge>
+                  {hasKey ? (
+                    <Badge tone="green" icon="check">Key 저장됨</Badge>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`${providerLabel(provider.providerKind)} API 키 설정`}
+                      className="rounded-full hover:brightness-90"
+                      onClick={(event) => openAdvanced(event.currentTarget, account)}
+                    >
+                      <Badge tone="orange">Key 필요</Badge>
+                    </button>
+                  )}
                 </SettingsRow>
               );
             })}
@@ -431,7 +486,7 @@ export function SettingsPanel() {
         </div>
 
         {/* Column 2 — Usage */}
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-5">
           <SettingsSection title="사용 환경">
             <SliderRow
               title="단축키 감지"
@@ -575,12 +630,18 @@ export function SettingsPanel() {
         </div>
 
         {/* Advanced AI settings */}
-        {isAiAdvancedOpen && (
-          <div className="animate-fade-in grid grid-cols-1 items-start gap-x-6 gap-y-5 md:col-span-2 md:grid-cols-2">
-            <div className="space-y-3">
-              <div className="flex items-baseline justify-between gap-3 px-1">
-                <h2 className="text-sub font-semibold text-label-2">Provider 연결</h2>
-                <span className="text-caption text-label-3">URL은 Gateway 모드에서만 수정됩니다.</span>
+        {advanced && (
+          <div
+            ref={advancedPanel}
+            className="animate-fade-in grid scroll-mt-4 grid-cols-1 items-start gap-x-6 gap-y-5 md:col-span-2 md:grid-cols-2"
+          >
+            <div className="min-w-0 space-y-3">
+              <div className="flex flex-wrap items-center gap-x-3 px-1">
+                <h2 className="text-sub font-semibold text-label-2">서비스 연결</h2>
+                <span className="text-caption text-label-2">URL은 Gateway에서만 수정합니다.</span>
+                <Button size="sm" variant="plain" className="-my-[3px] ml-auto" onClick={() => setAdvanced(null)}>
+                  접기
+                </Button>
               </div>
 
               {settings.aiProviderConfigs.map((provider) => {
@@ -594,7 +655,11 @@ export function SettingsPanel() {
                   connectionOptions.push({ value: "chatgpt", label: "ChatGPT" });
                 }
                 return (
-                  <div key={provider.id} className="form-group">
+                  <div
+                    key={provider.id}
+                    ref={advanced.account === publicAccount ? keyGroup : undefined}
+                    className="form-group"
+                  >
                     <SettingsRow
                       title={providerLabel(provider.providerKind)}
                       description={{
@@ -612,9 +677,8 @@ export function SettingsPanel() {
                       />
                     </SettingsRow>
 
-                    {connection === "chatgpt" ? (
-                      <ChatGptLogin />
-                    ) : (
+                    {connection === "chatgpt" && <ChatGptLogin />}
+                    {connection === "custom" && (
                       <div className="form-row">
                         <input
                           type="url"
@@ -632,13 +696,13 @@ export function SettingsPanel() {
                           }}
                           placeholder={PROVIDER_DEFAULT_ENDPOINTS[provider.providerKind]}
                           className="field field-sm min-w-0 flex-1"
-                          disabled={isLoading || provider.endpointMode === "public"}
+                          disabled={isLoading}
                         />
                         <Button
                           size="sm"
                           onMouseDown={(e) => e.preventDefault()}
                           onClick={() => handleProviderBaseUrlReset(provider.id, provider.providerKind)}
-                          disabled={isLoading || provider.endpointMode === "public"}
+                          disabled={isLoading}
                         >
                           기본값
                         </Button>
@@ -660,20 +724,23 @@ export function SettingsPanel() {
               })}
 
               {activeGatewayProviders.length > 0 && (
-                <div className="form-group">
+                <div
+                  ref={advanced.account === CUSTOM_ENDPOINT_API_KEY_ACCOUNT ? keyGroup : undefined}
+                  className="form-group"
+                >
                   <div className="form-row">
                     <ApiKeyInput
                       account={CUSTOM_ENDPOINT_API_KEY_ACCOUNT}
                       hasApiKey={customKeyReady}
                       label="Gateway 공통 API 키"
-                      description="Gateway 모드의 provider가 함께 사용합니다."
+                      description="Gateway로 연결한 서비스가 함께 사용합니다."
                     />
                   </div>
                 </div>
               )}
             </div>
 
-            <div className="space-y-3">
+            <div className="min-w-0 space-y-3">
               <h2 className="px-1 text-sub font-semibold text-label-2">모델 관리</h2>
 
               <div className="form-group">
@@ -818,7 +885,7 @@ function SettingsSection({ title, footer, children }: SettingsSectionProps) {
     <section>
       <h2 className="mb-1.5 px-1 text-sub font-semibold text-label-2">{title}</h2>
       <div className="form-group">{children}</div>
-      {footer && <p className="mt-1.5 space-y-0.5 px-1 text-caption text-label-3">{footer}</p>}
+      {footer && <p className="mt-1.5 space-y-0.5 px-1 text-caption text-label-2">{footer}</p>}
     </section>
   );
 }
@@ -827,16 +894,21 @@ interface SettingsRowProps {
   title: ReactNode;
   description?: string;
   children?: ReactNode;
+  wideControl?: boolean;
 }
 
-function SettingsRow({ title, description, children }: SettingsRowProps) {
+function SettingsRow({ title, description, children, wideControl }: SettingsRowProps) {
   return (
-    <div className="form-row">
-      <div className="min-w-0 flex-1">
+    <div className="form-row flex-wrap gap-y-1.5">
+      <div className={wideControl ? "min-w-0 flex-[1_1_200px]" : "min-w-0 flex-[1_1_88px]"}>
         <div className="text-body text-label">{title}</div>
-        {description && <p className="mt-0.5 text-caption text-label-3">{description}</p>}
+        {description && <p className="mt-0.5 text-caption text-label-2">{description}</p>}
       </div>
-      {children && <div className="flex shrink-0 items-center gap-2">{children}</div>}
+      {children && (
+        <div className={`flex min-w-0 flex-wrap items-center gap-2 ${wideControl ? "flex-[1_1_250px]" : ""}`}>
+          {children}
+        </div>
+      )}
     </div>
   );
 }
@@ -865,10 +937,10 @@ function SliderRow({
   disabled,
 }: SliderRowProps) {
   return (
-    <SettingsRow title={title} description={description}>
+    <SettingsRow wideControl title={title} description={description}>
       <Slider
         label={title}
-        className="w-[170px]"
+        className="min-w-0 flex-1"
         min={min}
         max={max}
         step={step}

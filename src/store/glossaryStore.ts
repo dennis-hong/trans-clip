@@ -23,11 +23,11 @@ interface GlossaryStore {
   addEntry: (entry: {
     keyword: string;
     description: string;
-  }) => Promise<GlossaryEntry | null>;
+  }) => Promise<GlossaryEntry>;
   updateEntry: (
     id: string,
     updates: { keyword?: string; description?: string }
-  ) => Promise<boolean>;
+  ) => Promise<GlossaryEntry>;
   deleteEntry: (id: string) => Promise<boolean>;
   importGlossary: (
     filePath: string,
@@ -72,29 +72,26 @@ export const useGlossaryStore = create<GlossaryStore>((set) => ({
     }
   },
 
+  // Save errors belong to the open editor. Let it handle the rejection
+  // without replacing the underlying list with a fetch error.
   addEntry: async (entry) => {
-    set({ isLoading: true, error: null });
+    set({ isLoading: true });
     try {
       const newEntry = await invoke<GlossaryEntry>("add_glossary_entry", entry);
 
       set((state) => ({
         entries: [...state.entries, newEntry],
         total: state.total + 1,
-        isLoading: false,
       }));
 
       return newEntry;
-    } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
-      return null;
+    } finally {
+      set({ isLoading: false });
     }
   },
 
   updateEntry: async (id, updates) => {
-    set({ isLoading: true, error: null });
+    set({ isLoading: true });
     try {
       const updatedEntry = await invoke<GlossaryEntry>(
         "update_glossary_entry",
@@ -107,16 +104,11 @@ export const useGlossaryStore = create<GlossaryStore>((set) => ({
 
       set((state) => ({
         entries: state.entries.map((e) => (e.id === id ? updatedEntry : e)),
-        isLoading: false,
       }));
 
-      return true;
-    } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
-      return false;
+      return updatedEntry;
+    } finally {
+      set({ isLoading: false });
     }
   },
 

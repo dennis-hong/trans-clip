@@ -34,12 +34,15 @@ export function GlossaryList({ toolbarSlot }: GlossaryListProps) {
     });
   }, [fetchEntries, searchQuery]);
 
-  const handleAddNew = useCallback(() => {
+  const handleAddNew = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
+    // WebKit does not always focus a button when clicked with a mouse.
+    event.currentTarget.focus({ preventScroll: true });
     setEditingEntry(undefined);
     setIsEditorOpen(true);
   }, []);
 
-  const handleEdit = useCallback((entry: GlossaryEntry) => {
+  const handleEdit = useCallback((entry: GlossaryEntry, opener: HTMLElement) => {
+    opener.focus({ preventScroll: true });
     setEditingEntry(entry);
     setIsEditorOpen(true);
   }, []);
@@ -79,7 +82,7 @@ export function GlossaryList({ toolbarSlot }: GlossaryListProps) {
 
   const controls = (
     <>
-      <div className="relative w-[260px] shrink">
+      <div className="relative w-[260px] min-w-0 shrink">
         <label htmlFor="glossary-search" className="sr-only">
           용어집 검색
         </label>
@@ -100,7 +103,7 @@ export function GlossaryList({ toolbarSlot }: GlossaryListProps) {
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-3">
-        <span className="text-caption tabular-nums text-label-3">{entries.length}개</span>
+        <span className="drawer-count text-caption tabular-nums text-label-3">{entries.length}개</span>
         <Button variant="primary" tone="purple" icon="plus" onClick={handleAddNew}>
           추가
         </Button>
@@ -178,7 +181,7 @@ export function GlossaryList({ toolbarSlot }: GlossaryListProps) {
 // Glossary term as a tinted glass note
 interface GlossaryCardProps {
   entry: GlossaryEntry;
-  onEdit: (entry: GlossaryEntry) => void;
+  onEdit: (entry: GlossaryEntry, opener: HTMLElement) => void;
   onDelete: (id: string) => void;
 }
 
@@ -188,14 +191,14 @@ function GlossaryCard({ entry, onEdit, onDelete }: GlossaryCardProps) {
       role="button"
       tabIndex={0}
       aria-label={`용어 ${entry.keyword} 수정`}
-      onClick={() => onEdit(entry)}
+      onClick={(e) => onEdit(entry, e.currentTarget)}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget) {
           return;
         }
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          onEdit(entry);
+          onEdit(entry, e.currentTarget);
         }
       }}
       className="group note note-purple min-h-[136px] w-full cursor-default px-3.5 pb-2 pt-3.5"
@@ -219,7 +222,7 @@ function GlossaryCard({ entry, onEdit, onDelete }: GlossaryCardProps) {
             size="sm"
             onClick={(e) => {
               e.stopPropagation();
-              onEdit(entry);
+              onEdit(entry, e.currentTarget);
             }}
           />
           <IconButton

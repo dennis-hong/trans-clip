@@ -1,3 +1,4 @@
+import { useEffect, useId, useRef, useState } from "react";
 import { IconButton, Kbd } from "@/components/common";
 
 interface Shortcut {
@@ -7,8 +8,8 @@ interface Shortcut {
 
 // Mirrors the handlers in DrawerPanel (keyboard) and the global hotkeys in the backend.
 const GLOBAL_SHORTCUTS: Shortcut[] = [
-  { keys: "⌘CC", label: "선택한 텍스트 번역 (⌘C 두 번)" },
-  { keys: "⌘EE", label: "선택한 텍스트 다듬기 (⌘E 두 번)" },
+  { keys: "⌘CC", label: "선택한 텍스트 번역" },
+  { keys: "⌘EE", label: "선택한 텍스트 다듬기" },
   { keys: "⌘⌥V", label: "클립보드 히스토리 열기" },
   { keys: "ESC", label: "닫기" },
 ];
@@ -28,23 +29,74 @@ function ShortcutRow({ keys, label }: Shortcut) {
       <span className="flex w-[52px] shrink-0 justify-end">
         <Kbd>{keys}</Kbd>
       </span>
-      <span className="truncate text-sub text-label-2">{label}</span>
+      <span className="text-sub text-label-2">{label}</span>
     </li>
   );
 }
 
-/** Keyboard cheat sheet that opens on hover or keyboard focus. */
 export function ShortcutsPopover() {
-  return (
-    <div className="group relative">
-      <IconButton icon="keyboard" label="단축키 보기" title="" iconSize={17} />
+  const [mode, setMode] = useState<"hover" | "open" | null>(null);
+  const wrapper = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const id = useId();
 
-      <div className="pointer-events-none absolute right-0 top-full z-30 pt-2 opacity-0 transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-        {/* The toolbar drags the window; reading the cheat sheet must not. */}
-        <div className="popover w-[520px] px-5 py-4" onMouseDown={(e) => e.stopPropagation()}>
-          <div className="grid grid-cols-2 gap-x-8">
+  useEffect(() => {
+    if (!mode) return;
+    if (mode === "open") panel.current?.focus({ preventScroll: true });
+
+    const dismissOutside = (event: Event) => {
+      if (!wrapper.current?.contains(event.target as Node)) setMode(null);
+    };
+    const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMode(null);
+      if (mode === "open") wrapper.current?.querySelector("button")?.focus();
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("keydown", dismissOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("keydown", dismissOnEscape);
+    };
+  }, [mode]);
+
+  return (
+    <div
+      ref={wrapper}
+      onMouseLeave={() => setMode((current) => current === "hover" ? null : current)}
+    >
+      <IconButton
+        icon="keyboard"
+        label="단축키 보기"
+        title=""
+        iconSize={17}
+        aria-expanded={mode !== null}
+        aria-controls={mode ? id : undefined}
+        // The count shrinks when the last page loads and can move this button under a stationary pointer.
+        onMouseMove={(event) => {
+          if (!mode && (event.movementX || event.movementY)) setMode("hover");
+        }}
+        onClick={() => setMode(mode === "open" ? null : "open")}
+      />
+      {mode && (
+        <div className="shortcut-help" onMouseDown={(event) => event.stopPropagation()}>
+          <div
+            id={id}
+            ref={panel}
+            role="region"
+            aria-label="단축키 도움말"
+            tabIndex={0}
+            className="popover grid grid-cols-1 gap-x-3 gap-y-4 min-[490px]:grid-cols-2"
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") event.stopPropagation();
+            }}
+          >
             <div>
-              <h2 className="mb-2.5 text-caption font-semibold text-label-3">어디서나</h2>
+              <h2 className="mb-2.5 text-caption font-semibold text-label-2">어디서나</h2>
               <ul className="space-y-2">
                 {GLOBAL_SHORTCUTS.map((shortcut) => (
                   <ShortcutRow key={shortcut.keys} {...shortcut} />
@@ -52,7 +104,7 @@ export function ShortcutsPopover() {
               </ul>
             </div>
             <div>
-              <h2 className="mb-2.5 text-caption font-semibold text-label-3">히스토리에서</h2>
+              <h2 className="mb-2.5 text-caption font-semibold text-label-2">히스토리에서</h2>
               <ul className="space-y-2">
                 {HISTORY_SHORTCUTS.map((shortcut) => (
                   <ShortcutRow key={shortcut.keys} {...shortcut} />
@@ -61,7 +113,7 @@ export function ShortcutsPopover() {
             </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

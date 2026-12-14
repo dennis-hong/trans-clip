@@ -63,12 +63,12 @@ export function useTranslationStream(
     setGlossaryApplied(response.glossaryApplied ?? []);
     setTokenUsage(response.tokenUsage ?? null);
 
-    const translatedText = response.translatedText ?? "";
+    const translatedText = response.success ? response.translatedText ?? "" : "";
     setFullText(translatedText);
     setStreamedText(translatedText);
 
-    if (!response.success && response.error) {
-      setError(response.error.message);
+    if (!response.success) {
+      setError(response.error?.message || "번역 요청에 실패했습니다.");
     } else if (!translatedText.trim()) {
       setError(EMPTY_TRANSLATION_RESULT_MESSAGE);
     } else {
@@ -154,7 +154,7 @@ export function useTranslationStream(
             }
             case "error":
               terminalEventReceived = true;
-              setError(event.data.message);
+              setError(event.data.message || "번역 요청에 실패했습니다.");
               setStreamedText("");
               setFullText("");
               setIsStreaming(false);
@@ -203,8 +203,12 @@ export function useTranslationStream(
         if (isStaleRequest()) {
           return;
         }
-        const message = err instanceof Error ? err.message : String(err);
-        setError(message);
+        const message = err instanceof DOMException && err.name === "TimeoutError"
+          ? "응답 시간이 초과되었습니다. 연결 상태를 확인해 주세요."
+          : err instanceof Error ? err.message : String(err);
+        setStreamedText("");
+        setFullText("");
+        setError(message || "번역 요청에 실패했습니다.");
         setIsStreaming(false);
         if (requestId === requestIdRef.current) {
           detachActiveChannel();

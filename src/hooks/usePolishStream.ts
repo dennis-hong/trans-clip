@@ -62,12 +62,12 @@ export function usePolishStream(): UsePolishStreamReturn {
     setDetectedLanguage(response.detectedLanguage ?? null);
     setTokenUsage(response.tokenUsage ?? null);
 
-    const polishedText = response.polishedText ?? "";
+    const polishedText = response.success ? response.polishedText ?? "" : "";
     setFullText(polishedText);
     setStreamedText(polishedText);
 
-    if (!response.success && response.error) {
-      setError(response.error.message);
+    if (!response.success) {
+      setError(response.error?.message || "다듬기 요청에 실패했습니다.");
     } else if (!polishedText.trim()) {
       setError(EMPTY_POLISH_RESULT_MESSAGE);
     } else {
@@ -151,7 +151,7 @@ export function usePolishStream(): UsePolishStreamReturn {
             }
             case "error":
               terminalEventReceived = true;
-              setError(event.data.message);
+              setError(event.data.message || "다듬기 요청에 실패했습니다.");
               setStreamedText("");
               setFullText("");
               setIsStreaming(false);
@@ -202,8 +202,12 @@ export function usePolishStream(): UsePolishStreamReturn {
         if (isStaleRequest()) {
           return;
         }
-        const message = err instanceof Error ? err.message : String(err);
-        setError(message);
+        const message = err instanceof DOMException && err.name === "TimeoutError"
+          ? "응답 시간이 초과되었습니다. 연결 상태를 확인해 주세요."
+          : err instanceof Error ? err.message : String(err);
+        setStreamedText("");
+        setFullText("");
+        setError(message || "다듬기 요청에 실패했습니다.");
         setIsStreaming(false);
         if (requestId === requestIdRef.current) {
           detachActiveChannel();

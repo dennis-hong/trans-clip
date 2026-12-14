@@ -1,8 +1,9 @@
 import { useEffect, useCallback, useState, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { usePopupActions } from "@/hooks/usePopupActions";
+import { PopupNotice, PopupResultActions } from "@/components/common/PopupResultActions";
 import { useTranslationStream } from "@/hooks/useTranslationStream";
 import { useWindowDrag } from "@/hooks/useWindowDrag";
-import { useClipboardStore, useSettingsStore } from "@/store";
+import { useSettingsStore } from "@/store";
 import { Badge, Button, Icon, IconButton, Kbd, Select, Spinner } from "@/components/common";
 import {
   DEFAULT_MODEL_PROFILE_ID,
@@ -31,13 +32,11 @@ export function TranslationPopup({
     glossaryApplied,
     error,
   } = useTranslationStream();
-  const { createItem } = useClipboardStore();
+  const actions = usePopupActions({ sourceText, fullText, isStreaming, error, onClose });
+  const { editableText, setEditableText, isSourceModified, startRequest, isBusy } = actions;
   const { settings, fetchSettings } = useSettingsStore();
   const { handleDragStart } = useWindowDrag();
-  const [editableText, setEditableText] = useState(sourceText);
-  const [isSaved, setIsSaved] = useState(false);
   const [selectedModel, setSelectedModel] = useState<ModelProfileId | undefined>(undefined);
-  const saveStatusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heightMeasureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSuggestedHeightRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -46,9 +45,6 @@ export function TranslationPopup({
 
   useEffect(() => {
     return () => {
-      if (saveStatusTimeoutRef.current) {
-        clearTimeout(saveStatusTimeoutRef.current);
-      }
       if (heightMeasureTimeoutRef.current) {
         clearTimeout(heightMeasureTimeoutRef.current);
       }
@@ -60,11 +56,6 @@ export function TranslationPopup({
       void fetchSettings();
     }
   }, [fetchSettings, settings]);
-
-  // Sync editableText when sourceText changes
-  useEffect(() => {
-    setEditableText(sourceText);
-  }, [sourceText]);
 
   const modelProfiles = settings?.aiModelProfiles ?? [];
   const providerConfigs = settings?.aiProviderConfigs ?? [];
@@ -85,97 +76,24 @@ export function TranslationPopup({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceText]);  // Intentionally exclude translate to prevent re-runs
 
-  const handleCopy = useCallback(async () => {
-    const textToCopy = fullText || streamedText;
-    if (textToCopy) {
-      try {
-        await invoke("set_clipboard", { text: textToCopy });
-        onClose();
-      } catch (err) {
-        console.error("Failed to copy:", err);
-      }
-    }
-  }, [fullText, streamedText, onClose]);
-
-  const handleReplace = useCallback(async () => {
-    const textToReplace = fullText || streamedText;
-    if (textToReplace) {
-      try {
-        // Run hide + paste in one backend command to avoid a race where the
-        // second invoke is dropped after hiding the WebView.
-        const response = await invoke<{ success: boolean; error?: { code: string; message: string } }>(
-          "hide_and_paste_text",
-          { text: textToReplace }
-        );
-        if (!response.success && response.error) {
-          console.error("Paste failed:", response.error.code, response.error.message);
-        }
-        onClose();
-      } catch (err) {
-        console.error("Failed to replace:", err);
-      }
-    }
-  }, [fullText, streamedText, onClose]);
-
-  // Handle keyboard shortcuts (ESC to close, Cmd/Ctrl+Enter to replace, Cmd/Ctrl+Shift+C to copy)
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        if (!isStreaming && (fullText || streamedText)) {
-          handleReplace();
-        }
-      } else if (
-        // e.code: e.key is "ㅊ" under the Korean input source
-        e.code === "KeyC" &&
-        e.shiftKey &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.altKey
-      ) {
-        e.preventDefault();
-        if (!isStreaming && (fullText || streamedText)) {
-          handleCopy();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, isStreaming, fullText, streamedText, handleReplace, handleCopy]);
-
   const handleRetranslate = useCallback(() => {
-    if (editableText.trim()) {
+    if (!isBusy && !isStreaming && editableText.trim()) {
+      startRequest(editableText);
       translate(editableText, selectedModel);
     }
-  }, [editableText, selectedModel, translate]);
+  }, [editableText, isBusy, isStreaming, startRequest, selectedModel, translate]);
 
   const handleModelChange = (model: ModelProfileId) => {
     setSelectedModel(model === defaultModel ? undefined : model);
   };
 
-  const handleSaveAsPostIt = useCallback(async () => {
-    const textToSave = fullText || streamedText;
-    if (textToSave) {
-      const newItem = await createItem(textToSave);
-      if (newItem) {
-        setIsSaved(true);
-        // Reset saved state after 2 seconds
-        if (saveStatusTimeoutRef.current) {
-          clearTimeout(saveStatusTimeoutRef.current);
-        }
-        saveStatusTimeoutRef.current = setTimeout(() => {
-          setIsSaved(false);
-          saveStatusTimeoutRef.current = null;
-        }, 2000);
-      }
-    }
-  }, [fullText, streamedText, createItem]);
+  const notice = isSourceModified && !error && !isStreaming && fullText
+    ? "원문이 바뀌었습니다. 다시 번역해 주세요."
+    : actions.actionError;
 
-  // Check if source text has been modified
-  const isSourceModified = editableText !== sourceText;
+  useEffect(() => {
+    if (notice && resultContainerRef.current) resultContainerRef.current.scrollTop = 0;
+  }, [notice]);
 
   const displayLanguage = detectedLanguage ?? "en";
   const targetLanguage = displayLanguage === "ko" ? "en" : "ko";
@@ -183,14 +101,15 @@ export function TranslationPopup({
   const targetLabel = targetLanguage === "ko" ? "한국어" : "English";
 
   // Determine if we have content to display
-  const hasResult = Boolean(fullText || streamedText);
   const resultStatusMessage = error
     ? "번역에 문제가 생겼습니다."
     : isStreaming
       ? "번역 중입니다."
-      : hasResult
-        ? "번역이 완료되었습니다."
-        : "번역을 준비 중입니다.";
+      : isSourceModified
+        ? "이전 원문의 결과입니다."
+        : fullText
+          ? "번역이 완료되었습니다."
+          : "번역을 준비 중입니다.";
 
   const schedulePreferredHeightUpdate = useCallback(() => {
     if (!onPreferredHeightChange) {
@@ -241,6 +160,7 @@ export function TranslationPopup({
     schedulePreferredHeightUpdate();
   }, [
     editableText,
+    notice,
     fullText,
     streamedText,
     error,
@@ -282,7 +202,7 @@ export function TranslationPopup({
         <div className="flex h-full gap-3">
           {/* Source text (editable) */}
           <section className="flex min-w-0 flex-1 flex-col" aria-label="원문">
-            <div className="mb-2 flex items-center gap-2 px-1">
+            <div className="mb-2 flex flex-wrap items-center gap-2 px-1">
               <h2 className="text-sub font-semibold text-label-2">원문</h2>
               <Badge>{sourceLabel}</Badge>
               {isSourceModified && <Badge tone="orange">수정됨</Badge>}
@@ -307,25 +227,27 @@ export function TranslationPopup({
 
           {/* Translated text */}
           <section className="flex min-w-0 flex-1 flex-col" aria-label="번역 결과 영역">
-            <div className="mb-2 flex items-center gap-2 px-1">
+            <div className="mb-2 flex flex-wrap items-center gap-2 px-1">
               <h2 className="text-sub font-semibold text-label-2">번역 결과</h2>
               <Badge tone="accent">{targetLabel}</Badge>
+              {isSourceModified && fullText && !error && <Badge tone="orange">이전 원문 기준</Badge>}
             </div>
             <div
               ref={resultContainerRef}
-              className={`pane pane-result ${error ? "tone-red" : ""} min-h-0 flex-1 overflow-y-auto px-4 py-3.5`}
+              className={`pane pane-result ${error ? "tone-red" : notice ? "pane-notice" : ""} min-h-0 flex-1 overflow-y-auto px-4 py-3.5`}
               role="status"
               aria-live="polite"
               aria-atomic="true"
               aria-label="번역 결과"
             >
               <span className="sr-only">{resultStatusMessage}</span>
+              {notice && <PopupNotice message={notice} />}
               {error ? (
                 <div className="flex items-start gap-2.5">
                   <Icon name="warning" size={16} className="mt-0.5 shrink-0 text-red" />
                   <div className="min-w-0">
                     <p className="text-body font-medium text-red-fg">
-                      번역에 문제가 생겼습니다. 다시 시도해 주세요.
+                      번역을 완료하지 못했습니다. 다시 번역해 주세요.
                     </p>
                     <p className="selectable mt-1 break-words text-sub text-label-2">{error}</p>
                   </div>
@@ -366,45 +288,16 @@ export function TranslationPopup({
             ))}
           </Select>
           <Button
-            variant="tinted"
+            variant={isSourceModified || error ? "primary" : "tinted"}
             onClick={handleRetranslate}
-            disabled={isStreaming || !editableText.trim()}
+            disabled={isStreaming || isBusy || !editableText.trim()}
           >
             다시 번역
           </Button>
         </div>
 
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <Button
-            variant={isSaved ? "tinted" : "secondary"}
-            tone={isSaved ? "green" : "accent"}
-            icon={isSaved ? "check" : undefined}
-            onClick={handleSaveAsPostIt}
-            disabled={isStreaming || !hasResult || isSaved}
-          >
-            {isSaved ? "저장됨!" : "메모로 저장"}
-          </Button>
-          <Button
-            onClick={handleCopy}
-            disabled={isStreaming || !hasResult}
-            title="복사 (⌘+Shift+C)"
-          >
-            복사
-            <span className="text-micro font-medium opacity-70" aria-hidden="true">
-              ⌘⇧C
-            </span>
-          </Button>
-          <Button
-            variant="primary"
-            onClick={handleReplace}
-            disabled={isStreaming || !hasResult}
-            title="바꾸기 (⌘+Enter)"
-          >
-            바꾸기
-            <span className="text-micro font-medium opacity-70" aria-hidden="true">
-              ⌘↵
-            </span>
-          </Button>
+          <PopupResultActions actions={actions} />
         </div>
       </footer>
     </div>

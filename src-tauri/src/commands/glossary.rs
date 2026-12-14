@@ -34,15 +34,23 @@ fn is_keyword_unique_violation(err: &sqlx::Error) -> bool {
     }
 }
 
+fn glossary_save_error(err: sqlx::Error) -> String {
+    if is_keyword_unique_violation(&err) {
+        "DUPLICATE_KEYWORD".to_string()
+    } else {
+        err.to_string()
+    }
+}
+
 fn validate_keyword(keyword: &str) -> Result<(), String> {
-    if keyword.is_empty() || keyword.len() > 100 {
+    if keyword.trim().is_empty() || keyword.chars().count() > 100 {
         return Err("Keyword must be 1-100 characters".to_string());
     }
     Ok(())
 }
 
 fn validate_description(description: &str) -> Result<(), String> {
-    if description.is_empty() || description.len() > 500 {
+    if description.trim().is_empty() || description.chars().count() > 500 {
         return Err("Description must be 1-500 characters".to_string());
     }
     Ok(())
@@ -98,7 +106,7 @@ pub async fn add_glossary_entry(
     let db = &state.db;
     db.insert_glossary_entry(&entry)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(glossary_save_error)?;
 
     Ok(GlossaryEntryResponse::from(entry))
 }
@@ -122,7 +130,7 @@ pub async fn update_glossary_entry(
     let entry = db
         .update_glossary_entry(&id, keyword.as_deref(), description.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(glossary_save_error)?;
 
     entry
         .map(GlossaryEntryResponse::from)
@@ -320,4 +328,39 @@ pub async fn export_glossary(
         success: true,
         exported_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glossary_limits_count_unicode_characters() {
+        for character in ["가", "a", "🌐"] {
+            assert!(validate_keyword(&character.repeat(100)).is_ok());
+            assert!(validate_keyword(&character.repeat(101)).is_err());
+            assert!(validate_description(&character.repeat(500)).is_ok());
+            assert!(validate_description(&character.repeat(501)).is_err());
+        }
+        assert!(validate_keyword(" ").is_err());
+        assert!(validate_description("\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_key_is_reported_without_database_details() {
+        use sqlx::Connection;
+
+        let mut db = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE glossary_entries (keyword TEXT UNIQUE)")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let err = sqlx::query("INSERT INTO glossary_entries VALUES ('API'), ('API')")
+            .execute(&mut db)
+            .await
+            .unwrap_err();
+        assert_eq!(glossary_save_error(err), "DUPLICATE_KEYWORD");
+    }
 }

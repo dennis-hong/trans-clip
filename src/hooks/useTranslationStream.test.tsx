@@ -345,6 +345,7 @@ describe("useTranslationStream", () => {
             data: Record<string, unknown>;
           }) => void;
         };
+        activeChannel.onmessage?.({ event: "delta", data: { text: "partial" } });
         throw new Error("invoke timeout");
       }
       return undefined;
@@ -361,6 +362,7 @@ describe("useTranslationStream", () => {
     });
 
     expect(result.current.error).toBe("invoke timeout");
+    expect(result.current.fullText).toBe("");
     expect(result.current.streamedText).toBe("");
     expect(result.current.isStreaming).toBe(false);
   });

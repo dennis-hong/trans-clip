@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useLayoutEffect, useState, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -14,6 +14,7 @@ import {
   IconButton,
   Kbd,
   Segmented,
+  Select,
   Spinner,
   Toast,
 } from "@/components/common";
@@ -83,7 +84,6 @@ export function DrawerPanel({
 }: DrawerPanelProps) {
   const [currentView, setCurrentView] = useState<DrawerView>("history");
   const [drawerMode, setDrawerMode] = useState<DrawerMode>("expanded");
-  const [searchQuery, setSearchQuery] = useState("");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [toolbarSlot, setToolbarSlot] = useState<HTMLDivElement | null>(null);
@@ -108,6 +108,7 @@ export function DrawerPanel({
     },
   });
   const scrollRef = useRef<HTMLDivElement>(null);
+  const nextPageRef = useRef<{ query: string; offset: number } | null>(null);
   const lastSavedWidthRef = useRef<number>(0);
   const resizeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingTimeoutsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -126,7 +127,10 @@ export function DrawerPanel({
     pendingTimeoutsRef.current.clear();
   }, []);
 
-  const { items, isLoading, fetchHistory, deleteItem, togglePin } = useClipboardStore();
+  const {
+    items, total, hasMore, isLoading, historyError, historyQuery: searchQuery,
+    fetchHistory, refreshHistory, loadMoreHistory, deleteItem, togglePin,
+  } = useClipboardStore();
 
   const loadMonitors = useCallback(async () => {
     try {
@@ -144,13 +148,35 @@ export function DrawerPanel({
     }
   }, [savedMonitorIndex, setCurrentMonitor]);
 
-  // Keep a ref to items for keyboard handler (avoids re-registering listener on every items change)
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
+  // Cards and number shortcuts always use the same ordering.
+  const sortedItems = useMemo(() => [
+    ...items.filter((item) => item.isPinned),
+    ...items.filter((item) => !item.isPinned),
+  ], [items]);
 
-  // Fetch history on mount
+  const handleLoadMore = () => {
+    if (isLoading || !hasMore) return;
+    nextPageRef.current = { query: searchQuery, offset: items.length };
+    void loadMoreHistory();
+  };
+
+  useLayoutEffect(() => {
+    const page = nextPageRef.current;
+    if (!page || isLoading) return;
+    nextPageRef.current = null;
+    if (page.query !== searchQuery || historyError || items.length <= page.offset) return;
+    // Make the new cards reachable without scrolling through the preceding 50.
+    const firstNew = scrollRef.current?.querySelectorAll<HTMLButtonElement>("[data-history-card]")[page.offset];
+    firstNew?.scrollIntoView?.({ block: "nearest", inline: "start" });
+    firstNew?.focus({ preventScroll: true });
+  }, [items, isLoading, historyError, searchQuery]);
+
+  // Enter the loading state before painting a provisional count of zero.
+  useLayoutEffect(() => {
+    void fetchHistory();
+  }, [fetchHistory]);
+
   useEffect(() => {
-    fetchHistory();
     loadMonitors();
 
     // Initialize lastSavedWidth with current window width
@@ -165,7 +191,7 @@ export function DrawerPanel({
       }
     };
     initWidth();
-  }, [fetchHistory, loadMonitors]);
+  }, [loadMonitors]);
 
   useEffect(() => {
     return () => {
@@ -177,7 +203,7 @@ export function DrawerPanel({
   useEffect(() => {
     const unlisten = listen<{ mode: string; itemId?: string }>("postit_saved", async (event) => {
       // Refresh history when a postit is saved
-      await fetchHistory();
+      await refreshHistory();
       const message = event.payload.mode === "edit" ? "수정되었습니다" : "메모가 생성되었습니다";
       setToast({ message, type: "success" });
     });
@@ -185,7 +211,7 @@ export function DrawerPanel({
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [fetchHistory]);
+  }, [refreshHistory]);
 
   // Listen for window resize events and save the width when user manually resizes
   useEffect(() => {
@@ -231,13 +257,13 @@ export function DrawerPanel({
   useEffect(() => {
     const unlisten = listen<ClipboardChangedPayload>("clipboard_changed", () => {
       clearTimeout(clipboardDebounceRef.current);
-      clipboardDebounceRef.current = setTimeout(() => fetchHistory(), 100);
+      clipboardDebounceRef.current = setTimeout(() => void refreshHistory(), 100);
     });
     return () => {
       clearTimeout(clipboardDebounceRef.current);
       unlisten.then((fn) => fn());
     };
-  }, [fetchHistory]);
+  }, [refreshHistory]);
 
   // Handler for creating new post-it (defined before keyboard shortcuts useEffect)
   const handleCreateNewItem = useCallback(async () => {
@@ -255,10 +281,11 @@ export function DrawerPanel({
   // and quick selection (number keys 1-9) and ESC to close
   useEffect(() => {
     const handleKeyDown = async (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || document.querySelector('[aria-modal="true"]')) return;
       // ESC key - close the panel (in stealth mode)
       if (e.key === "Escape" && isStealthMode && onClose) {
         e.preventDefault();
-        onClose();
+        if (!e.repeat) onClose();
         return;
       }
 
@@ -330,12 +357,6 @@ export function DrawerPanel({
           }
         }
 
-        // Sort items: pinned first, then unpinned (use ref to avoid dep on items array)
-        const currentItems = itemsRef.current;
-        const pinnedItems = currentItems.filter((item) => item.isPinned);
-        const unpinnedItems = currentItems.filter((item) => !item.isPinned);
-        const sortedItemsList = [...pinnedItems, ...unpinnedItems];
-
         // Get item index from number key (use e.code for consistency)
         let itemIndex = -1;
         if (e.code === "Digit1" || e.code === "Numpad1") itemIndex = 0;
@@ -348,8 +369,8 @@ export function DrawerPanel({
         else if (e.code === "Digit8" || e.code === "Numpad8") itemIndex = 7;
         else if (e.code === "Digit9" || e.code === "Numpad9") itemIndex = 8;
 
-        if (itemIndex >= 0 && itemIndex < sortedItemsList.length) {
-          const item = sortedItemsList[itemIndex];
+        if (itemIndex >= 0 && itemIndex < sortedItems.length) {
+          const item = sortedItems[itemIndex];
           if (!item) return;
 
           // Shift + number: Translate
@@ -386,7 +407,7 @@ export function DrawerPanel({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [monitors.length, currentView, isStealthMode, onClose, onTranslate, onPolish, handleCreateNewItem, scheduleTimeout, setCurrentMonitor]);
+  }, [monitors.length, currentView, sortedItems, isStealthMode, onClose, onTranslate, onPolish, handleCreateNewItem, scheduleTimeout, setCurrentMonitor]);
 
   const updateDrawerMode = useCallback(async (mode: DrawerMode) => {
     setDrawerMode(mode);
@@ -408,14 +429,6 @@ export function DrawerPanel({
       console.error("Failed to set drawer mode:", err);
     }
   }, [scheduleTimeout]);
-
-  const handleSearch = useCallback(
-    (query: string) => {
-      setSearchQuery(query);
-      fetchHistory({ searchQuery: query || undefined });
-    },
-    [fetchHistory]
-  );
 
   const handleCopy = useCallback(async (item: ClipboardItem) => {
     try {
@@ -553,12 +566,15 @@ export function DrawerPanel({
     }
   };
 
-  const pinnedItems = items.filter((item) => item.isPinned);
-  const unpinnedItems = items.filter((item) => !item.isPinned);
-  const sortedItems = [...pinnedItems, ...unpinnedItems];
-
   const isCollapsed = drawerMode === "collapsed";
   const showBackButton = currentView !== "history";
+  const hasExtraControls = monitors.length > 1 || hasAccessibility === false;
+  const countLabel = `${searchQuery ? "검색 결과 " : ""}${hasMore ? `${items.length} / ` : ""}${total}개`;
+  const moreButton = (
+    <Button variant="tinted" onClick={handleLoadMore} disabled={isLoading} className="tabular-nums">
+      {countLabel} · {isLoading ? "불러오는 중…" : "더 보기"}
+    </Button>
+  );
 
   return (
     <div className="panel">
@@ -570,7 +586,10 @@ export function DrawerPanel({
       <div className="grabber" aria-hidden="true" />
 
       {/* Toolbar - draggable area */}
-      <header className="toolbar" onMouseDown={handleDragStart}>
+      <header
+        className={`toolbar drawer-toolbar ${hasExtraControls ? "drawer-with-tools" : ""}`}
+        onMouseDown={handleDragStart}
+      >
         {showBackButton && (
           <div className="flex items-center gap-2.5">
             <IconButton
@@ -588,7 +607,7 @@ export function DrawerPanel({
 
         {/* Search (history) */}
         {currentView === "history" && (
-          <div className="relative w-[260px] shrink">
+          <div className="drawer-search relative w-[260px] min-w-0 shrink">
             <label htmlFor="drawer-history-search" className="sr-only">
               클립보드 히스토리 검색
             </label>
@@ -601,9 +620,12 @@ export function DrawerPanel({
               id="drawer-history-search"
               type="text"
               value={searchQuery}
-              onChange={(e) => handleSearch(e.target.value)}
+              onChange={(e) => {
+                if (scrollRef.current) scrollRef.current.scrollLeft = 0;
+                void fetchHistory({ searchQuery: e.target.value || undefined });
+              }}
               aria-label="클립보드 히스토리 검색"
-              placeholder="검색"
+              placeholder="기록 검색"
               className="field field-search"
             />
           </div>
@@ -616,18 +638,33 @@ export function DrawerPanel({
 
         {/* Monitor selector - show only when multiple monitors are connected */}
         {monitors.length > 1 && (
-          <div className="flex items-center gap-2">
+          <div className="drawer-monitors flex shrink-0 items-center gap-2">
             <Icon name="display" size={15} className="text-label-3" />
-            <Segmented
-              ariaLabel="모니터 선택"
-              value={currentMonitor}
-              options={monitors.map((_, index) => ({
-                value: index,
-                label: String(index + 1),
-                title: `모니터 ${index + 1}로 이동 (⌥${index + 1})`,
-              }))}
-              onChange={handleMoveToMonitor}
-            />
+            {monitors.length > 3 ? (
+              <Select
+                aria-label="모니터 선택"
+                value={currentMonitor}
+                wrapperClassName="max-w-[150px]"
+                onChange={(e) => void handleMoveToMonitor(Number(e.target.value))}
+              >
+                {monitors.map((monitor, index) => (
+                  <option key={index} value={index}>
+                    {index + 1} · {monitor.name || "모니터"}
+                  </option>
+                ))}
+              </Select>
+            ) : (
+              <Segmented
+                ariaLabel="모니터 선택"
+                value={currentMonitor}
+                options={monitors.map((_, index) => ({
+                  value: index,
+                  label: String(index + 1),
+                  title: `모니터 ${index + 1}로 이동 (⌥${index + 1})`,
+                }))}
+                onChange={handleMoveToMonitor}
+              />
+            )}
           </div>
         )}
 
@@ -638,6 +675,7 @@ export function DrawerPanel({
             variant="tinted"
             tone="orange"
             icon="warning"
+            className="drawer-permission"
             title="단축키(⌘CC, ⌘EE)를 쓰려면 접근성 권한이 필요합니다"
             onClick={() => {
               void invoke("open_accessibility_settings").catch((err) => {
@@ -652,7 +690,7 @@ export function DrawerPanel({
 
         {/* Hotkey hints - only in history view */}
         {currentView === "history" && (
-          <div className="hidden shrink-0 items-center gap-3 text-caption text-label-3 md:flex">
+          <div className="drawer-hints hidden shrink-0 items-center gap-3 text-caption text-label-3 md:flex">
             <ShortcutHint keys="⌘CC" label="번역" title="선택한 텍스트 번역 (⌘C 두 번)" />
             <ShortcutHint keys="⌘EE" label="다듬기" title="선택한 텍스트 다듬기 (⌘E 두 번)" />
             <ShortcutHint keys="⌘⌥V" label="히스토리" title="클립보드 히스토리 열기" />
@@ -665,9 +703,11 @@ export function DrawerPanel({
               <ShortcutsPopover />
 
               {/* Item count */}
-              <span className="min-w-[2.5em] text-right text-caption tabular-nums text-label-3">
-                {items.length}개
-              </span>
+              {historyError === null && (!isLoading || items.length > 0) && (
+                <span className="drawer-count whitespace-nowrap text-caption font-medium tabular-nums text-label-2" aria-live="polite">
+                  {hasMore ? moreButton : countLabel}
+                </span>
+              )}
 
               <div className="cluster">
                 <IconButton icon="book" label="용어집" onClick={handleOpenGlossary} />
@@ -709,15 +749,24 @@ export function DrawerPanel({
       {!isCollapsed && (
         <div key={currentView} className="animate-fade-in min-h-0 flex-1 overflow-hidden">
           {currentView === "history" && (
-            <div className="relative h-full">
+            <div className="relative flex h-full flex-col">
               <p id="history-scroll-hint" className="sr-only">
                 좌우로 스크롤
               </p>
+              {historyError !== null && items.length > 0 && (
+                <div role="alert" className="flex shrink-0 items-center justify-center gap-2 px-3 pt-2 text-sub text-orange-fg">
+                  <Icon name="warning" size={15} />
+                  {historyError === "more" ? "다음 기록을 불러오지 못했습니다" : "기록을 갱신하지 못했습니다"}
+                  <Button size="sm" variant="tinted" onClick={historyError === "more" ? handleLoadMore : refreshHistory}>
+                    다시 불러오기
+                  </Button>
+                </div>
+              )}
               <div
                 ref={scrollRef}
                 onWheel={handleWheel}
                 aria-describedby="history-scroll-hint"
-                className="scroll-fade-x flex h-full scroll-smooth overflow-x-auto overflow-y-hidden px-4 py-4"
+                className="history-strip scroll-fade-x flex min-h-0 flex-1 scroll-ps-4 overflow-x-auto overflow-y-hidden px-4 py-4"
                 style={{ gap: CARD_GAP }}
               >
                 {/* Create new post-it card - always shown first */}
@@ -731,6 +780,13 @@ export function DrawerPanel({
                   >
                     <Spinner size={16} />
                     <span>히스토리를 불러오는 중…</span>
+                  </div>
+                ) : historyError !== null && items.length === 0 ? (
+                  <div role="alert" className="history-retry flex min-w-0 flex-1 flex-col items-center justify-center text-center">
+                    <Icon name="warning" size={24} className="text-orange-fg" />
+                    <strong className="mt-2 text-body text-label">기록을 불러올 수 없습니다</strong>
+                    <p className="mt-1 text-sub text-label-2">잠시 후 다시 시도해 주세요.</p>
+                    <Button className="mt-3" variant="tinted" onClick={refreshHistory}>다시 불러오기</Button>
                   </div>
                 ) : items.length === 0 ? (
                   <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
@@ -760,6 +816,9 @@ export function DrawerPanel({
                       showPasteButton={isStealthMode}
                     />
                   ))
+                )}
+                {hasMore && historyError === null && (
+                  <div className="history-end shrink-0 self-center pr-3">{moreButton}</div>
                 )}
               </div>
             </div>

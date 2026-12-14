@@ -1,17 +1,22 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DrawerPanel } from "./DrawerPanel";
 import { useClipboardStore } from "@/store";
 import type { ClipboardItem } from "@/types";
 
 const invokeMock = vi.fn();
+type Listener = (event: { payload: Record<string, string> }) => void;
+const listeners = new Map<string, Listener>();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(() => Promise.resolve(() => {})),
+  listen: (name: string, listener: Listener) => {
+    listeners.set(name, listener);
+    return Promise.resolve(() => listeners.delete(name));
+  },
 }));
 
 vi.mock("@tauri-apps/api/window", () => ({
@@ -22,9 +27,7 @@ vi.mock("@tauri-apps/api/window", () => ({
   }),
 }));
 
-// The panel hosts these views, but this suite only exercises the history strip.
 vi.mock("@/components/Settings/SettingsPanel", () => ({ SettingsPanel: () => null }));
-vi.mock("@/components/GlossaryManager/GlossaryList", () => ({ GlossaryList: () => null }));
 
 function makeItem(id: string, content: string, isPinned = false): ClipboardItem {
   return {
@@ -50,13 +53,18 @@ async function renderPanel(props: Partial<React.ComponentProps<typeof DrawerPane
   return screen.getByLabelText("클립보드 히스토리 검색") as HTMLInputElement;
 }
 
-describe("DrawerPanel keyboard shortcuts", () => {
+describe("DrawerPanel history actions", () => {
   beforeEach(() => {
+    listeners.clear();
     invokeMock.mockReset();
-    invokeMock.mockImplementation((command: string) => {
+    invokeMock.mockImplementation((command: string, args?: { searchQuery?: string }) => {
       switch (command) {
-        case "get_clipboard_history":
-          return Promise.resolve({ items: ITEMS, total: ITEMS.length, hasMore: false });
+        case "get_clipboard_history": {
+          const items = ITEMS.filter((item) => item.content.includes(args?.searchQuery ?? ""));
+          return Promise.resolve({ items, total: items.length, hasMore: false });
+        }
+        case "get_glossary_entries":
+          return Promise.resolve({ entries: [], total: 0 });
         case "get_monitors":
           return Promise.resolve([]);
         case "get_current_monitor_index":
@@ -65,9 +73,175 @@ describe("DrawerPanel keyboard shortcuts", () => {
           return Promise.resolve(null);
       }
     });
-    useClipboardStore.setState({ items: [], total: 0, hasMore: false, isLoading: false, error: null });
+    useClipboardStore.setState(useClipboardStore.getInitialState());
     // jsdom does not implement element scrolling.
     Element.prototype.scrollBy = vi.fn();
+  });
+
+  it("retries a failed page in place and focuses the first new card without copying", async () => {
+    invokeMock.mockResolvedValueOnce({ items: ITEMS.slice(0, 1), total: 2, hasMore: true });
+    await renderPanel();
+    const toolbar = within(screen.getByRole("banner"));
+    invokeMock.mockRejectedValueOnce("temporary failure");
+    fireEvent.click(toolbar.getByRole("button", { name: "1 / 2개 · 더 보기" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("다음 기록을 불러오지 못했습니다");
+    expect(screen.getByRole("button", { name: "메모 first note 복사" })).toBeInTheDocument();
+    invokeMock.mockResolvedValueOnce({ items: ITEMS.slice(1), total: 2, hasMore: false });
+    fireEvent.click(screen.getByRole("button", { name: "다시 불러오기" }));
+    expect(await screen.findByRole("button", { name: "메모 second note 복사" })).toHaveFocus();
+    expect(toolbar.getByText("2개")).toBeInTheDocument();
+    expect(screen.queryByText(/더 보기/)).toBeNull();
+    expect(setClipboardCalls()).toHaveLength(0);
+  });
+
+  it("dismisses shortcut help before the drawer and returns keyboard focus", async () => {
+    const onClose = vi.fn();
+    const search = await renderPanel({ onClose });
+    const trigger = screen.getByRole("button", { name: "단축키 보기" });
+    expect(screen.queryByText("어디서나")).toBeNull();
+    fireEvent.mouseEnter(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(trigger);
+    const help = screen.getByRole("region", { name: "단축키 도움말" });
+    expect(help).toHaveFocus();
+    expect(within(help).getAllByRole("listitem")).toHaveLength(10);
+    fireEvent.keyDown(help, { key: "1", code: "Digit1" });
+    expect(setClipboardCalls()).toHaveLength(0);
+    fireEvent.keyDown(help, { key: "Escape" });
+    expect(trigger).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByText("히스토리에서")).toBeNull();
+    fireEvent.click(trigger);
+    fireEvent.pointerDown(search);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("uses the latest query for delayed clipboard updates, editor saves and number keys", async () => {
+    const search = await renderPanel();
+    listeners.get("clipboard_changed")!({ payload: {} });
+    fireEvent.change(search, { target: { value: "second" } });
+    await screen.findByText("검색 결과 1개");
+    const queries = () => invokeMock.mock.calls
+      .filter(([cmd]) => cmd === "get_clipboard_history")
+      .map(([, args]) => args.searchQuery);
+    await waitFor(() => expect(queries()).toEqual([undefined, "second", "second"]));
+    await act(async () => listeners.get("postit_saved")!({ payload: { mode: "edit" } }));
+    expect(queries()).toEqual([undefined, "second", "second", "second"]);
+    expect(search).toHaveValue("second");
+    expect(screen.queryByRole("button", { name: "메모 first note 복사" })).toBeNull();
+    fireEvent.keyDown(window, { key: "1", code: "Digit1" });
+    await screen.findByText("클립보드에 복사됨!");
+    expect(setClipboardCalls()).toEqual([["set_clipboard", { text: "second note" }]]);
+  });
+
+  it("does not expose cards or shortcuts from another query during a failed search", async () => {
+    const search = await renderPanel();
+    invokeMock.mockRejectedValueOnce("database unavailable");
+    fireEvent.change(search, { target: { value: "second" } });
+    fireEvent.keyDown(window, { key: "1", code: "Digit1" });
+    expect(setClipboardCalls()).toHaveLength(0);
+    expect(await screen.findByRole("alert")).toHaveTextContent("기록을 불러올 수 없습니다");
+    expect(screen.queryByText("검색 결과가 없습니다")).toBeNull();
+    expect(screen.queryByText("검색 결과 0개")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "다시 불러오기" }));
+    await screen.findByText("검색 결과 1개");
+    expect(search).toHaveValue("second");
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(search, { target: { value: "missing" } });
+    await screen.findByText("검색 결과가 없습니다");
+    expect(screen.getByText("검색 결과 0개")).toBeVisible();
+  });
+
+  it("distinguishes failed first load from an empty history and recovers on retry", async () => {
+    invokeMock.mockRejectedValueOnce("unavailable");
+    render(<DrawerPanel isStealthMode />);
+    await screen.findByText("기록을 불러올 수 없습니다");
+    expect(screen.queryByText("새 메모를 만들어보세요")).toBeNull();
+    expect(screen.queryByText("0개")).toBeNull();
+    invokeMock.mockResolvedValueOnce({ items: [], total: 0, hasMore: false });
+    fireEvent.click(screen.getByRole("button", { name: "다시 불러오기" }));
+    await screen.findByText("새 메모를 만들어보세요");
+    expect(screen.getByText("0개")).toBeVisible();
+  });
+
+  it("retains matching cards when a refresh fails and retries with the filter", async () => {
+    const search = await renderPanel();
+    fireEvent.change(search, { target: { value: "second" } });
+    await screen.findByText("검색 결과 1개");
+    invokeMock.mockRejectedValueOnce("unavailable");
+    await act(async () => listeners.get("postit_saved")!({ payload: { mode: "create" } }));
+    expect(screen.getByText("기록을 갱신하지 못했습니다")).toBeVisible();
+    expect(screen.getByRole("button", { name: "메모 second note 복사" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "다시 불러오기" }));
+    await screen.findByText("검색 결과 1개");
+    expect(screen.queryByText("기록을 갱신하지 못했습니다")).toBeNull();
+  });
+
+  it("keeps Esc inside the glossary editor and returns focus to the toolbar", async () => {
+    const onClose = vi.fn();
+    await renderPanel({ onClose });
+    fireEvent.click(screen.getByRole("button", { name: "용어집" }));
+    const opener = await screen.findByRole("button", { name: "추가" });
+    await screen.findByText("용어집이 비어있습니다");
+    fireEvent.click(opener);
+    const dialog = within(screen.getByRole("dialog"));
+    const input = dialog.getByRole("textbox", { name: "용어" });
+    const submit = dialog.getByRole("button", { name: "추가" });
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: "Tab", shiftKey: true });
+    expect(submit).toHaveFocus();
+    fireEvent.keyDown(submit, { key: "Tab" });
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(opener).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(opener, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the editor once without copying or hiding the drawer", async () => {
+    const onClose = vi.fn();
+    await renderPanel({ onClose });
+    const edit = screen.getAllByRole("button", { name: "편집" })[0]!;
+    fireEvent.click(edit, { detail: 1 });
+    fireEvent.click(edit, { detail: 2 });
+    fireEvent.doubleClick(edit);
+
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "open_postit_editor")).toEqual([
+      ["open_postit_editor", { mode: "edit", itemId: "a" }],
+    ]);
+    expect(setClipboardCalls()).toHaveLength(0);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("switches to a menu for many monitors and keeps permission and close actions", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command, args) => command === "get_monitors"
+      ? Promise.resolve(Array.from({ length: 6 }, (_, i) => ({ name: "Display " + i })))
+      : original(command, args));
+    const onClose = vi.fn();
+    await renderPanel({ hasAccessibility: false, onClose });
+    const menu = await screen.findByRole("combobox", { name: "모니터 선택" });
+    fireEvent.change(menu, { target: { value: "5" } });
+    await waitFor(() => expect(menu).toHaveValue("5"));
+    expect(invokeMock).toHaveBeenCalledWith("move_to_monitor", { monitorIndex: 5, anchor: "bottom" });
+    fireEvent.click(screen.getByRole("button", { name: "접근성 권한 필요" }));
+    expect(invokeMock).toHaveBeenCalledWith("open_accessibility_settings");
+    fireEvent.click(screen.getByRole("button", { name: "닫기 (ESC)" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("copies only once and never opens the editor on a double click", async () => {
+    await renderPanel();
+    const copy = screen.getByRole("button", { name: "메모 first note 복사" });
+    fireEvent.click(copy, { detail: 1 });
+    fireEvent.click(copy, { detail: 2 });
+    fireEvent.doubleClick(copy);
+
+    await screen.findByText("클립보드에 복사됨!");
+    expect(setClipboardCalls()).toEqual([["set_clipboard", { text: "first note" }]]);
+    expect(invokeMock).not.toHaveBeenCalledWith("open_postit_editor", expect.anything());
   });
 
   it("copies the Nth note when a number key is pressed", async () => {
@@ -75,6 +249,7 @@ describe("DrawerPanel keyboard shortcuts", () => {
 
     fireEvent.keyDown(window, { key: "2", code: "Digit2" });
 
+    await screen.findByText("클립보드에 복사됨!");
     expect(setClipboardCalls()).toEqual([["set_clipboard", { text: "second note" }]]);
   });
 

@@ -1,5 +1,5 @@
-import { memo, useCallback } from "react";
-import { Icon, IconButton, Kbd } from "@/components/common";
+import { memo } from "react";
+import { Button, Icon, IconButton, Kbd } from "@/components/common";
 import type { ClipboardItem } from "@/types";
 
 interface PostItCardProps {
@@ -62,100 +62,22 @@ function getTitle(content: string): string {
 export const PostItCard = memo(function PostItCard({ item, index, color, onCopy, onPaste, onDelete, onTogglePin, onTranslate, onPolish, onEdit, showPasteButton }: PostItCardProps) {
   const cardColor = color || getColorFromId(item.id);
 
-  const handleCopy = useCallback(() => {
-    onCopy(item);
-  }, [item, onCopy]);
-
-  const handlePaste = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (onPaste) {
-        onPaste(item);
-      }
-    },
-    [item, onPaste]
-  );
-
-  const handleDelete = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation();
-      onDelete(item.id);
-    },
-    [item.id, onDelete]
-  );
-
-  const handleTogglePin = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation();
-      onTogglePin(item.id);
-    },
-    [item.id, onTogglePin]
-  );
-
-  const handleTranslate = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (onTranslate) {
-        onTranslate(item);
-      }
-    },
-    [item, onTranslate]
-  );
-
-  const handlePolish = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (onPolish) {
-        onPolish(item);
-      }
-    },
-    [item, onPolish]
-  );
-
-  const handleEdit = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (onEdit) {
-        onEdit(item);
-      }
-    },
-    [item, onEdit]
-  );
-
-  const handleDoubleClick = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (onEdit) {
-        onEdit(item);
-      }
-    },
-    [item, onEdit]
-  );
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.target !== e.currentTarget) {
-        return;
-      }
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        onCopy(item);
-      }
-    },
-    [item, onCopy]
-  );
-
   return (
     <div
-      onClick={handleCopy}
-      onDoubleClick={handleDoubleClick}
-      onKeyDown={handleKeyDown}
-      role="button"
-      tabIndex={0}
-      aria-label={`메모 ${getTitle(item.content)} 복사`}
       className={`group note ${cardColor} ${item.isPinned ? "note-pinned" : ""} h-full cursor-default px-3.5 pb-2 pt-3.5`}
       style={{ width: POSTIT_CARD_WIDTH }}
     >
+      {/* The copy target and the footer actions are separate buttons. */}
+      <button
+        type="button"
+        data-history-card
+        aria-label={`메모 ${getTitle(item.content)} 복사`}
+        className="absolute inset-0 rounded-[inherit]"
+        onClick={(event) => {
+          if (event.detail <= 1) onCopy(item);
+        }}
+      />
+
       {/* Title row: quick-select key, first line, pin state */}
       <div className="flex items-start gap-2">
         {index !== undefined && index < 9 && (
@@ -193,7 +115,7 @@ export const PostItCard = memo(function PostItCard({ item, index, color, onCopy,
               label="번역"
               size="sm"
               className="hover:text-accent-fg"
-              onClick={handleTranslate}
+              onClick={() => onTranslate(item)}
             />
           )}
           {onPolish && (
@@ -202,21 +124,32 @@ export const PostItCard = memo(function PostItCard({ item, index, color, onCopy,
               label="다듬기"
               size="sm"
               className="hover:text-purple-fg"
-              onClick={handlePolish}
+              onClick={() => onPolish(item)}
             />
           )}
-          {onEdit && <IconButton icon="square-pencil" label="편집" size="sm" onClick={handleEdit} />}
+          {onEdit && (
+            <Button
+              size="sm"
+              icon="square-pencil"
+              className="gap-1 px-1.5 text-accent-fg"
+              onClick={(event) => {
+                if (event.detail <= 1) onEdit(item);
+              }}
+            >
+              편집
+            </Button>
+          )}
           {showPasteButton && onPaste && (
-            <IconButton icon="clipboard" label="붙여넣기" size="sm" onClick={handlePaste} />
+            <IconButton icon="clipboard" label="붙여넣기" size="sm" onClick={() => onPaste(item)} />
           )}
           <IconButton
             icon={item.isPinned ? "pin-fill" : "pin"}
             label={item.isPinned ? "고정 해제" : "고정"}
             size="sm"
             className={item.isPinned ? "text-accent hover:text-accent" : ""}
-            onClick={handleTogglePin}
+            onClick={() => onTogglePin(item.id)}
           />
-          <IconButton icon="trash" label="삭제" size="sm" danger onClick={handleDelete} />
+          <IconButton icon="trash" label="삭제" size="sm" danger onClick={() => onDelete(item.id)} />
         </div>
       </div>
     </div>

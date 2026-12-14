@@ -301,13 +301,29 @@ pub async fn hide_and_paste_text(
     state: State<'_, AppState>,
     text: String,
 ) -> Result<PasteResponse, String> {
-    if let Some(window) = app.get_webview_window("main") {
-        if let Err(err) = window.hide() {
-            log::warn!("hide_and_paste_text: failed to hide main window: {}", err);
-        }
-    }
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window is unavailable".to_string())?;
+    window.hide().map_err(|err| err.to_string())?;
 
-    paste_text(state, text).await
+    let result = paste_text(state, text).await;
+    // A hidden WebView can suspend JS. Restore the existing popup here, before
+    // returning either an unsuccessful paste response or a command error.
+    restore_on_paste_failure(&result, || {
+        if let Err(err) = window.show() {
+            log::warn!("Failed to restore popup after paste failure: {}", err);
+        }
+        if let Err(err) = window.set_focus() {
+            log::warn!("Failed to focus popup after paste failure: {}", err);
+        }
+    });
+    result
+}
+
+fn restore_on_paste_failure(result: &Result<PasteResponse, String>, restore: impl FnOnce()) {
+    if !matches!(result, Ok(response) if response.success) {
+        restore();
+    }
 }
 
 #[tauri::command]
@@ -419,5 +435,29 @@ pub async fn paste_text(state: State<'_, AppState>, text: String) -> Result<Past
                 message: "Paste operations only supported on macOS".to_string(),
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{restore_on_paste_failure, PasteResponse};
+
+    #[test]
+    fn only_a_successful_paste_leaves_the_popup_hidden() {
+        let response = |success| {
+            Ok(PasteResponse {
+                success,
+                error: None,
+            })
+        };
+        for (result, should_restore) in [
+            (response(true), false),
+            (response(false), true),
+            (Err("clipboard unavailable".to_string()), true),
+        ] {
+            let mut restored = false;
+            restore_on_paste_failure(&result, || restored = true);
+            assert_eq!(restored, should_restore);
+        }
     }
 }

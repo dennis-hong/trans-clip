@@ -96,6 +96,7 @@ export function ApiKeyInput({
       <div className="relative">
         <input
           id={inputId}
+          data-api-key
           type={showKey ? "text" : "password"}
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
@@ -114,7 +115,7 @@ export function ApiKeyInput({
         </button>
       </div>
       {error && <p className="mt-1.5 text-caption text-red-fg">{error}</p>}
-      <p className="mt-1.5 text-caption text-label-3">{description}</p>
+      <p className="mt-1.5 text-caption text-label-2">{description}</p>
       <div className="mt-2.5 flex items-center gap-2">
         <Button
           size="sm"

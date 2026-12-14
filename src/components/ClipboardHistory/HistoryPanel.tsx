@@ -7,10 +7,9 @@ import { Button, Icon, IconButton, Modal, Spinner, Toast } from "@/components/co
 import type { ClipboardItem, ClipboardChangedPayload } from "@/types";
 
 export function HistoryPanel() {
-  const [searchQuery, setSearchQuery] = useState("");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
-  const { items, isLoading, error, hasMore, fetchHistory, deleteItem, togglePin, clearAll } =
+  const { items, isLoading, error, hasMore, fetchHistory, refreshHistory, loadMoreHistory, historyQuery: searchQuery, deleteItem, togglePin, clearAll } =
     useClipboardStore();
 
   useEffect(() => {
@@ -22,18 +21,17 @@ export function HistoryPanel() {
   useEffect(() => {
     const unlisten = listen<ClipboardChangedPayload>("clipboard_changed", () => {
       clearTimeout(clipboardDebounceRef.current);
-      clipboardDebounceRef.current = setTimeout(() => fetchHistory(), 100);
+      clipboardDebounceRef.current = setTimeout(() => void refreshHistory(), 100);
     });
 
     return () => {
       clearTimeout(clipboardDebounceRef.current);
       unlisten.then((fn) => fn());
     };
-  }, [fetchHistory]);
+  }, [refreshHistory]);
 
   const handleSearch = useCallback(
     (query: string) => {
-      setSearchQuery(query);
       fetchHistory({ searchQuery: query || undefined });
     },
     [fetchHistory]
@@ -62,10 +60,6 @@ export function HistoryPanel() {
     },
     [togglePin]
   );
-
-  const handleLoadMore = useCallback(() => {
-    fetchHistory({ offset: items.length, searchQuery: searchQuery || undefined });
-  }, [fetchHistory, items.length, searchQuery]);
 
   const handleClearAll = useCallback(async () => {
     const success = await clearAll();
@@ -169,7 +163,7 @@ export function HistoryPanel() {
               <Button
                 variant="tinted"
                 className="w-full"
-                onClick={handleLoadMore}
+                onClick={loadMoreHistory}
                 disabled={isLoading}
               >
                 {isLoading ? "Loading..." : "Load more"}

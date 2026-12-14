@@ -1,10 +1,10 @@
 import { useEffect, useCallback, useState, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { usePopupActions } from "@/hooks/usePopupActions";
+import { PopupNotice, PopupResultActions } from "@/components/common/PopupResultActions";
 import { usePolishStream } from "@/hooks/usePolishStream";
 import { useWindowDrag } from "@/hooks/useWindowDrag";
 import {
   usePolishStore,
-  useClipboardStore,
   useSettingsStore,
   POLISH_CONTEXTS,
   POLISH_CHANNELS,
@@ -13,6 +13,8 @@ import {
 import { Badge, Button, Icon, IconButton, Kbd, Select, Spinner } from "@/components/common";
 import type { ModelProfileId, PolishContext, PolishChannel, PolishOption } from "@/types";
 import { DEFAULT_MODEL_PROFILE_ID, formatModelProfileOption } from "@/types";
+
+const COMPACT_LAYOUT = "(max-width: 899px), (max-height: 330px)";
 
 interface PolishPopupProps {
   sourceText: string;
@@ -34,13 +36,35 @@ export function PolishPopup({
     fullText,
     error,
   } = usePolishStream();
-  const { createItem } = useClipboardStore();
+  const [compact, setCompact] = useState(() => window.matchMedia?.(COMPACT_LAYOUT).matches ?? false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsToggle = useRef<HTMLButtonElement>(null);
+  const contextSelect = useRef<HTMLSelectElement>(null);
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    settingsToggle.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const media = window.matchMedia?.(COMPACT_LAYOUT);
+    if (!media) return;
+    const onChange = () => {
+      setCompact(media.matches);
+      setSettingsOpen(false);
+    };
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  const actions = usePopupActions({
+    sourceText, fullText, isStreaming, error, onClose,
+    onEscape: settingsOpen ? closeSettings : onClose,
+    resultHidden: settingsOpen,
+  });
+  const { editableText, setEditableText, isSourceModified, startRequest, isBusy } = actions;
   const { settings, fetchSettings } = useSettingsStore();
   const { handleDragStart } = useWindowDrag();
-  const [editableText, setEditableText] = useState(sourceText);
-  const [isSaved, setIsSaved] = useState(false);
   const [selectedModel, setSelectedModel] = useState<ModelProfileId | undefined>(undefined);
-  const saveStatusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heightMeasureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSuggestedHeightRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -49,9 +73,6 @@ export function PolishPopup({
 
   useEffect(() => {
     return () => {
-      if (saveStatusTimeoutRef.current) {
-        clearTimeout(saveStatusTimeoutRef.current);
-      }
       if (heightMeasureTimeoutRef.current) {
         clearTimeout(heightMeasureTimeoutRef.current);
       }
@@ -63,11 +84,6 @@ export function PolishPopup({
       void fetchSettings();
     }
   }, [fetchSettings, settings]);
-
-  // Sync editableText when sourceText changes
-  useEffect(() => {
-    setEditableText(sourceText);
-  }, [sourceText]);
 
   const modelProfiles = settings?.aiModelProfiles ?? [];
   const providerConfigs = settings?.aiProviderConfigs ?? [];
@@ -93,123 +109,42 @@ export function PolishPopup({
   // Polish on source text changes (including first mount)
   useEffect(() => {
     if (sourceText) {
+      setSettingsOpen(false);
       polish(sourceText, lastContext, lastChannel, lastOptions);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceText]);
 
-  const handleCopy = useCallback(async () => {
-    const textToCopy = fullText || streamedText;
-    if (textToCopy) {
-      try {
-        await invoke("set_clipboard", { text: textToCopy });
-        onClose();
-      } catch (err) {
-        console.error("Failed to copy:", err);
-      }
-    }
-  }, [fullText, streamedText, onClose]);
-
-  const handleReplace = useCallback(async () => {
-    const textToReplace = fullText || streamedText;
-    if (textToReplace) {
-      try {
-        // Run hide + paste in one backend command to avoid a race where the
-        // second invoke is dropped after hiding the WebView.
-        const response = await invoke<{
-          success: boolean;
-          error?: { code: string; message: string };
-        }>("hide_and_paste_text", { text: textToReplace });
-        if (!response.success && response.error) {
-          console.error(
-            "Paste failed:",
-            response.error.code,
-            response.error.message
-          );
-        }
-        onClose();
-      } catch (err) {
-        console.error("Failed to replace:", err);
-      }
-    }
-  }, [fullText, streamedText, onClose]);
-
-  // Handle keyboard shortcuts (ESC to close, Cmd/Ctrl+Enter to replace, Cmd/Ctrl+Shift+C to copy)
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        if (!isStreaming && (fullText || streamedText)) {
-          handleReplace();
-        }
-      } else if (
-        // e.code: e.key is "ㅊ" under the Korean input source
-        e.code === "KeyC" &&
-        e.shiftKey &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.altKey
-      ) {
-        e.preventDefault();
-        if (!isStreaming && (fullText || streamedText)) {
-          handleCopy();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, isStreaming, fullText, streamedText, handleReplace, handleCopy]);
-
   const handleRepolish = useCallback(() => {
-    if (editableText.trim()) {
+    if (!isBusy && !isStreaming && editableText.trim()) {
+      if (settingsOpen) closeSettings();
+      startRequest(editableText);
       polish(editableText, lastContext, lastChannel, lastOptions, selectedModel);
     }
-  }, [editableText, lastContext, lastChannel, lastOptions, selectedModel, polish]);
+  }, [editableText, isBusy, isStreaming, settingsOpen, closeSettings, startRequest, lastContext, lastChannel, lastOptions, selectedModel, polish]);
 
   const handleModelChange = (model: ModelProfileId) => {
     setSelectedModel(model === defaultModel ? undefined : model);
   };
 
-  const handleSaveAsPostIt = useCallback(async () => {
-    const textToSave = fullText || streamedText;
-    if (textToSave) {
-      const newItem = await createItem(textToSave);
-      if (newItem) {
-        setIsSaved(true);
-        // Reset saved state after 2 seconds
-        if (saveStatusTimeoutRef.current) {
-          clearTimeout(saveStatusTimeoutRef.current);
-        }
-        saveStatusTimeoutRef.current = setTimeout(() => {
-          setIsSaved(false);
-          saveStatusTimeoutRef.current = null;
-        }, 2000);
-      }
-    }
-  }, [fullText, streamedText, createItem]);
+  const notice = isSourceModified && !error && !isStreaming && fullText
+    ? "원문이 바뀌었습니다. 다시 다듬어 주세요."
+    : actions.actionError;
 
-  const handleTranslate = useCallback(() => {
-    const textToTranslate = fullText || streamedText;
-    if (textToTranslate && onTranslate) {
-      onTranslate(textToTranslate);
-    }
-  }, [fullText, streamedText, onTranslate]);
-
-  // Check if source text has been modified
-  const isSourceModified = editableText !== sourceText;
+  useEffect(() => {
+    if (notice && resultContainerRef.current) resultContainerRef.current.scrollTop = 0;
+  }, [notice]);
 
   // Determine if we have content to display
-  const hasResult = Boolean(fullText || streamedText);
   const resultStatusMessage = error
     ? "글 다듬기에 문제가 생겼습니다."
     : isStreaming
       ? "글을 다듬는 중입니다."
-      : hasResult
-        ? "글 다듬기가 완료되었습니다."
-        : "글 다듬기를 준비 중입니다.";
+      : isSourceModified
+        ? "이전 원문의 결과입니다."
+        : fullText
+          ? "글 다듬기가 완료되었습니다."
+          : "글 다듬기를 준비 중입니다.";
 
   const schedulePreferredHeightUpdate = useCallback(() => {
     if (!onPreferredHeightChange) {
@@ -269,9 +204,16 @@ export function PolishPopup({
   };
 
   useEffect(() => {
+    if (settingsOpen) {
+      if (heightMeasureTimeoutRef.current) clearTimeout(heightMeasureTimeoutRef.current);
+      return;
+    }
     schedulePreferredHeightUpdate();
   }, [
+    compact,
+    settingsOpen,
     editableText,
+    notice,
     fullText,
     streamedText,
     error,
@@ -283,8 +225,25 @@ export function PolishPopup({
     schedulePreferredHeightUpdate,
   ]);
 
+  useEffect(() => {
+    if (settingsOpen) contextSelect.current?.focus();
+  }, [settingsOpen]);
+
+  const contextName = POLISH_CONTEXTS.find((item) => item.id === lastContext)?.name;
+  const channelName = POLISH_CHANNELS.find((item) => item.id === lastChannel)?.name;
+  const repolishButton = (
+    <Button
+      variant={isSourceModified || error ? "primary" : "tinted"}
+      tone="purple"
+      onClick={handleRepolish}
+      disabled={isStreaming || isBusy || !editableText.trim()}
+    >
+      다시 다듬기
+    </Button>
+  );
+
   return (
-    <div ref={containerRef} className="tone-purple animate-fade-in flex h-full w-full flex-col">
+    <div ref={containerRef} className="polish-popup tone-purple animate-fade-in flex h-full w-full flex-col">
       <div className="grabber" aria-hidden="true" />
 
       {/* Toolbar - draggable area */}
@@ -305,12 +264,12 @@ export function PolishPopup({
       </header>
 
       {/* Draft → polished, with the tuning controls underneath */}
-      <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3 pt-3">
-        <div className="flex min-h-0 flex-1 gap-3">
+      <div className="polish-content flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3 pt-3">
+        <div hidden={settingsOpen} className={settingsOpen ? "hidden" : "polish-reading flex min-h-0 flex-1 gap-3"}>
           {/* Source text (editable) */}
           <section className="flex min-w-0 flex-1 flex-col" aria-label="원문">
-            <div className="mb-2 flex items-center gap-2 px-1">
-              <h2 className="text-sub font-semibold text-label-2">원문 (러프한 초안)</h2>
+            <div className="mb-2 flex flex-wrap items-center gap-2 px-1">
+              <h2 className="text-sub font-semibold text-label-2">원문</h2>
               {isSourceModified && <Badge tone="orange">수정됨</Badge>}
             </div>
             <div className="pane flex min-h-0 flex-1">
@@ -332,25 +291,27 @@ export function PolishPopup({
           </div>
 
           {/* Result */}
-          <section className="flex min-w-0 flex-1 flex-col" aria-label="정돈된 결과 영역">
-            <div className="mb-2 flex items-center gap-2 px-1">
-              <h2 className="text-sub font-semibold text-label-2">정돈된 결과</h2>
+          <section className="flex min-w-0 flex-1 flex-col" aria-label="다듬은 글 영역">
+            <div className="mb-2 flex flex-wrap items-center gap-2 px-1">
+              <h2 className="text-sub font-semibold text-label-2">다듬은 글</h2>
+              {isSourceModified && fullText && !error && <Badge tone="orange">이전 원문 기준</Badge>}
             </div>
             <div
               ref={resultContainerRef}
-              className={`pane pane-result ${error ? "tone-red" : ""} min-h-0 flex-1 overflow-y-auto px-4 py-3`}
+              className={`pane pane-result ${error ? "tone-red" : notice ? "pane-notice" : ""} min-h-0 flex-1 overflow-y-auto px-4 py-3`}
               role="status"
               aria-live="polite"
               aria-atomic="true"
               aria-label="다듬기 결과"
             >
               <span className="sr-only">{resultStatusMessage}</span>
+              {notice && <PopupNotice message={notice} />}
               {error ? (
                 <div className="flex items-start gap-2.5">
                   <Icon name="warning" size={16} className="mt-0.5 shrink-0 text-red" />
                   <div className="min-w-0">
                     <p className="text-body font-medium text-red-fg">
-                      글 다듬기에 문제가 생겼습니다. 다시 시도해 주세요.
+                      글 다듬기를 완료하지 못했습니다. 다시 시도해 주세요.
                     </p>
                     <p className="selectable mt-1 break-words text-sub text-label-2">{error}</p>
                   </div>
@@ -373,13 +334,20 @@ export function PolishPopup({
         </div>
 
         {/* Tuning controls: what it is for (row 1), how it should read (row 2) */}
-        <div className="control-bar shrink-0 space-y-2.5 px-3.5 py-3">
+        <div
+          id="polish-settings"
+          hidden={compact && !settingsOpen}
+          className={`control-bar space-y-2.5 px-3.5 py-3 ${
+            compact ? (settingsOpen ? "min-h-0 flex-1 overflow-y-auto" : "hidden") : "shrink-0"
+          }`}
+        >
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
             <div className="flex items-center gap-2">
               <label htmlFor="polish-context" className="text-sub text-label-3">
                 상황
               </label>
               <Select
+                ref={contextSelect}
                 id="polish-context"
                 value={lastContext}
                 onChange={(e) => handleContextChange(e.target.value as PolishContext)}
@@ -409,12 +377,13 @@ export function PolishPopup({
               </Select>
             </div>
 
-            <div className="flex items-center gap-2">
-              <label htmlFor="polish-model" className="text-sub text-label-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <label className="shrink-0 text-sub text-label-3" htmlFor="polish-model">
                 모델
               </label>
               <Select
                 id="polish-model"
+                wrapperClassName="min-w-0 max-w-[300px]"
                 value={displayModel}
                 onChange={(e) => handleModelChange(e.target.value as ModelProfileId)}
               >
@@ -448,53 +417,42 @@ export function PolishPopup({
               ))}
             </div>
 
-            <Button
-              variant="tinted"
-              onClick={handleRepolish}
-              disabled={isStreaming || !editableText.trim()}
-            >
-              다시 다듬기
-            </Button>
+            {!compact && repolishButton}
           </div>
         </div>
+        {compact && (
+          <div className="flex shrink-0 items-center justify-between gap-2">
+            <button
+              ref={settingsToggle}
+              type="button"
+              aria-expanded={settingsOpen}
+              aria-controls="polish-settings"
+              disabled={isBusy}
+              className="btn"
+              onClick={() => setSettingsOpen(!settingsOpen)}
+            >
+              <Icon name="chevron-down" size={13} className={settingsOpen ? "rotate-180" : ""} />
+              {settingsOpen ? "설정 닫기" : "다듬기 설정"}
+            </button>
+            <span className="truncate text-sub text-label-2" title={`${contextName} · ${channelName}`}>
+              {contextName} · {channelName}
+            </span>
+            {repolishButton}
+          </div>
+        )}
       </div>
 
       {/* Actions */}
       <footer className="footbar flex shrink-0 flex-wrap items-center justify-end gap-2 px-4 py-3">
-        <Button variant="tinted" tone="accent" onClick={handleTranslate} disabled={isStreaming || !hasResult}>
+        <Button
+          variant="tinted"
+          tone="accent"
+          onClick={() => actions.outputText && onTranslate?.(actions.outputText)}
+          disabled={!actions.outputText || !onTranslate}
+        >
           번역
         </Button>
-        <Button
-          variant={isSaved ? "tinted" : "secondary"}
-          tone={isSaved ? "green" : "accent"}
-          icon={isSaved ? "check" : undefined}
-          onClick={handleSaveAsPostIt}
-          disabled={isStreaming || !hasResult || isSaved}
-        >
-          {isSaved ? "저장됨!" : "메모로 저장"}
-        </Button>
-        <Button
-          onClick={handleCopy}
-          disabled={isStreaming || !hasResult}
-          title="복사 (⌘+Shift+C)"
-        >
-          복사
-          <span className="text-micro font-medium opacity-70" aria-hidden="true">
-            ⌘⇧C
-          </span>
-        </Button>
-        <Button
-          variant="primary"
-          tone="purple"
-          onClick={handleReplace}
-          disabled={isStreaming || !hasResult}
-          title="바꾸기 (⌘+Enter)"
-        >
-          바꾸기
-          <span className="text-micro font-medium opacity-70" aria-hidden="true">
-            ⌘↵
-          </span>
-        </Button>
+        <PopupResultActions actions={actions} tone="purple" />
       </footer>
     </div>
   );

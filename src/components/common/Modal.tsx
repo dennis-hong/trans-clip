@@ -1,4 +1,4 @@
-import React, { useEffect, useCallback } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { IconButton } from "./IconButton";
 
 interface ModalProps {
@@ -9,6 +9,10 @@ interface ModalProps {
   showCloseButton?: boolean;
 }
 
+const focusable = [
+  "button", "input:not([type=hidden])", "textarea", "select", "a[href]", "[tabindex]",
+].map((selector) => selector + ":not(:disabled):not([tabindex='-1']):not([hidden])").join(",");
+
 /** Sheet-style dialog: dimmed backdrop, centered glass sheet. */
 export function Modal({
   isOpen,
@@ -17,41 +21,62 @@ export function Modal({
   children,
   showCloseButton = true,
 }: ModalProps) {
-  const handleKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    },
-    [onClose]
-  );
+  const dialogRef = useRef<HTMLDialogElement>(null);
 
-  useEffect(() => {
-    if (isOpen) {
-      document.addEventListener("keydown", handleKeyDown);
-      return () => document.removeEventListener("keydown", handleKeyDown);
-    }
-  }, [isOpen, handleKeyDown]);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!isOpen || !dialog) return;
+    const opener = document.activeElement;
+    // Older WebKit versions lack showModal. Keep keyboard handling in both cases.
+    if (dialog.showModal) dialog.showModal();
+    else dialog.setAttribute("open", "");
+    (dialog.querySelector<HTMLElement>(focusable) ?? dialog).focus();
+
+    return () => {
+      dialog.close?.();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
-  const hasHeader = title || showCloseButton;
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDialogElement>) => {
+    if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    } else if (event.key === "Tab") {
+      // Recompute the endpoints as form validation can disable the last button.
+      const controls = event.currentTarget.querySelectorAll<HTMLElement>(focusable);
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (!first || !last) {
+        event.preventDefault();
+      } else if (event.target === event.currentTarget || event.target === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    }
+  };
 
   return (
-    <div className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center p-4">
-      {/* Backdrop: matches the window's rounded shape so corners stay clean */}
-      <div
-        className="absolute inset-0 rounded-panel bg-black/25 backdrop-blur-[3px]"
-        onClick={onClose}
-      />
-
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="sheet animate-pop-in relative w-full max-w-[400px]"
-      >
-        {hasHeader && (
+    <dialog
+      ref={dialogRef}
+      aria-modal="true"
+      aria-label={title}
+      className="modal-layer animate-fade-in rounded-panel bg-black/25 p-4 backdrop-blur-[3px]"
+      onKeyDown={handleKeyDown}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="sheet animate-pop-in relative max-h-full w-full max-w-[400px] overflow-y-auto">
+        {(title || showCloseButton) && (
           <div className="flex items-center justify-between gap-3 px-5 pt-4">
             {title ? <h2 className="text-title text-label">{title}</h2> : <span />}
             {showCloseButton && <IconButton icon="xmark" label="닫기" size="sm" onClick={onClose} />}
@@ -60,6 +85,6 @@ export function Modal({
 
         <div className="px-5 pb-5 pt-3">{children}</div>
       </div>
-    </div>
+    </dialog>
   );
 }

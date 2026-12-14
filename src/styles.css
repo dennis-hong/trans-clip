@@ -308,6 +308,93 @@
     box-shadow: 0 -0.5px 0 var(--separator);
   }
 
+  /* Reserve a full second row for display and accessibility controls. The
+     history strip flexes into the remaining height, including manual resizes. */
+  @media (max-width: 740px) {
+    .drawer-toolbar {
+      gap: 8px;
+    }
+    .drawer-with-tools {
+      height: 92px;
+      flex-wrap: wrap;
+      align-content: space-evenly;
+      row-gap: 0;
+    }
+    .drawer-with-tools::after {
+      content: "";
+      order: 1;
+      flex-basis: 100%;
+    }
+    .drawer-monitors,
+    .drawer-permission {
+      order: 2;
+    }
+    .drawer-permission {
+      margin-left: auto;
+    }
+    .drawer-search {
+      flex: 1;
+    }
+  }
+  .history-end {
+    display: none;
+  }
+  .drawer-count .btn {
+    padding-inline: 10px;
+    font-size: 12px;
+  }
+  @media (max-width: 660px) {
+    .drawer-count {
+      display: none;
+    }
+    .history-end {
+      display: block;
+    }
+  }
+  @media (max-width: 1070px) {
+    .drawer-with-tools .drawer-hints {
+      display: none;
+    }
+  }
+  @media (max-height: 250px) {
+    .panel .history-strip {
+      padding-block: 6px;
+    }
+    .history-retry > svg,
+    .history-retry > p {
+      display: none;
+    }
+    .drawer-with-tools {
+      max-height: 76px;
+    }
+  }
+
+  .polish-reading {
+    min-height: 80px;
+  }
+  @media (max-height: 295px) {
+    .polish-popup .toolbar {
+      height: 42px;
+    }
+    .polish-popup .footbar,
+    .polish-popup .polish-content {
+      padding-block: 5px;
+      gap: 5px;
+    }
+    .polish-popup .polish-reading .pane-result,
+    .polish-popup .polish-reading textarea {
+      padding-block: 5px;
+    }
+  }
+  @media (max-width: 470px) {
+    .polish-popup .footbar .btn {
+      padding-inline: 10px;
+    }
+    .polish-popup .footbar .text-micro {
+      display: none;
+    }
+  }
+
   /* ---- Buttons ---- */
   .btn {
     --h: 28px;
@@ -494,6 +581,11 @@
   }
   .field:disabled {
     opacity: 0.5;
+  }
+  .field[aria-invalid="true"] {
+    box-shadow:
+      inset 0 0 0 1px rgb(var(--c-red) / 0.85),
+      0 0 0 3px rgb(var(--c-red) / 0.15);
   }
   .field-sm {
     padding: 5px 10px;
@@ -717,6 +809,13 @@
   }
 
   /* ---- Grouped form lists (System Settings style) ---- */
+  .settings-panel {
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
+  .settings-panel [data-api-key] {
+    scroll-margin-block: 36px;
+  }
   .form-group {
     overflow: hidden;
     border-radius: 12px;
@@ -826,6 +925,10 @@
     background: rgb(var(--tone) / 0.12);
     box-shadow: inset 0 0 0 0.5px rgb(var(--tone) / 0.3);
   }
+  .pane-notice {
+    background: var(--fill-1);
+    box-shadow: inset 0 0 0 0.5px var(--separator);
+  }
 
   /* Korean copy should wrap on word boundaries, not mid-word. */
   .reading {
@@ -913,12 +1016,48 @@
   }
 
   /* ---- Floating layers ---- */
+  .modal-layer[open] {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    border: 0;
+    z-index: 50;
+  }
+  .modal-layer::backdrop {
+    background: transparent;
+  }
+  .modal-layer button:focus-visible {
+    outline: 3px solid rgb(var(--c-accent));
+    outline-offset: 3px;
+  }
   .popover {
     border-radius: 14px;
     background: var(--pop-bg);
     -webkit-backdrop-filter: blur(30px) saturate(180%);
     backdrop-filter: blur(30px) saturate(180%);
     box-shadow: var(--shadow-pop);
+  }
+  /* Position against the toolbar, regardless of the count and monitor controls. */
+  .shortcut-help {
+    position: absolute;
+    top: 44px;
+    right: 12px;
+    z-index: 30;
+    width: min(520px, 100vw - 24px);
+    padding-top: 10px;
+  }
+  .shortcut-help .popover {
+    max-height: calc(100vh - 66px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 14px 16px;
   }
   .sheet {
     border-radius: 20px;

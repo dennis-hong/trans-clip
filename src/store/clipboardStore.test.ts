@@ -22,13 +22,7 @@ function makeItem(id: string, content: string): ClipboardItem {
 describe("useClipboardStore", () => {
   beforeEach(() => {
     invokeMock.mockReset();
-    useClipboardStore.setState({
-      items: [],
-      total: 0,
-      hasMore: false,
-      isLoading: false,
-      error: null,
-    });
+    useClipboardStore.setState(useClipboardStore.getInitialState());
   });
 
   it("fetchHistory replaces items on fresh load", async () => {
@@ -70,6 +64,40 @@ describe("useClipboardStore", () => {
     expect(state.hasMore).toBe(false);
   });
 
+  it("pages the active search once and keeps the expanded results on refresh", async () => {
+    const all = Array.from({ length: 65 }, (_, index) => makeItem(String(index), `note ${index}`));
+    const { fetchHistory, refreshHistory, loadMoreHistory } = useClipboardStore.getState();
+    invokeMock
+      .mockResolvedValueOnce({ items: all.slice(0, 50), total: 65, hasMore: true })
+      .mockResolvedValueOnce({ items: all.slice(50), total: 65, hasMore: false })
+      .mockResolvedValueOnce({ items: all, total: 65, hasMore: false });
+
+    await fetchHistory({ searchQuery: "note" });
+    await Promise.all([loadMoreHistory(), loadMoreHistory()]);
+    await loadMoreHistory();
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenLastCalledWith("get_clipboard_history", {
+      searchQuery: "note", offset: 50, limit: 50,
+    });
+    expect(useClipboardStore.getState()).toMatchObject({ items: all, total: 65, hasMore: false });
+
+    await refreshHistory();
+    expect(invokeMock).toHaveBeenLastCalledWith("get_clipboard_history", {
+      searchQuery: "note", offset: 0, limit: 100,
+    });
+    expect(useClipboardStore.getState().items).toEqual(all);
+  });
+
+  it("reconciles overlapping pages after a new clipboard item changes the offset", async () => {
+    const all = ["new", "first", "second"].map((id) => makeItem(id, id));
+    useClipboardStore.setState({ items: [all[1]], total: 2, hasMore: true });
+    invokeMock
+      .mockResolvedValueOnce({ items: all.slice(1), total: 3, hasMore: false })
+      .mockResolvedValueOnce({ items: all, total: 3, hasMore: false });
+    await useClipboardStore.getState().loadMoreHistory();
+    expect(useClipboardStore.getState()).toMatchObject({ items: all, total: 3, hasMore: false });
+  });
+
   it("fetchHistory ignores stale responses when calls overlap", async () => {
     let resolveFirst: ((value: unknown) => void) | undefined;
     let resolveSecond: ((value: unknown) => void) | undefined;
@@ -107,6 +135,38 @@ describe("useClipboardStore", () => {
     const state = useClipboardStore.getState();
     expect(state.items.map((item) => item.id)).toEqual(["2"]);
     expect(state.items[0]?.content).toBe("new-result");
+  });
+
+  it("ignores a late refresh error after the query changes", async () => {
+    const { fetchHistory, refreshHistory } = useClipboardStore.getState();
+    invokeMock.mockResolvedValueOnce({ items: [makeItem("1", "Friday")], total: 1, hasMore: false });
+    await fetchHistory({ searchQuery: "Friday" });
+    let failRefresh!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_, reject) => {
+      failRefresh = () => reject(new Error("old request failed"));
+    }));
+    const pending = refreshHistory();
+    const monday = makeItem("2", "Monday");
+    invokeMock.mockResolvedValueOnce({ items: [monday], total: 1, hasMore: false });
+    await fetchHistory({ searchQuery: "Monday" });
+    failRefresh();
+    await pending;
+
+    expect(useClipboardStore.getState()).toMatchObject({
+      historyQuery: "Monday", historyError: null, items: [monday], isLoading: false,
+    });
+  });
+
+  it("keeps a failed mutation separate from a successful history lookup", async () => {
+    const { fetchHistory, deleteItem } = useClipboardStore.getState();
+    const item = makeItem("1", "Friday");
+    invokeMock.mockResolvedValueOnce({ items: [item], total: 1, hasMore: false });
+    await fetchHistory();
+    invokeMock.mockRejectedValueOnce("delete failed");
+    await deleteItem("1");
+    expect(useClipboardStore.getState()).toMatchObject({
+      items: [item], error: "delete failed", historyError: null,
+    });
   });
 
   it("addItem deduplicates by content and moves latest to top", () => {

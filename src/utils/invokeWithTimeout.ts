@@ -14,7 +14,7 @@ export async function invokeWithTimeout<T>(
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(
-      () => reject(new Error(`invoke("${cmd}") timed out after ${timeoutMs}ms`)),
+      () => reject(new DOMException(`invoke("${cmd}") timed out after ${timeoutMs}ms`, "TimeoutError")),
       timeoutMs
     );
   });

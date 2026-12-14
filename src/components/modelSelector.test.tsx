@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PolishPopup } from "./PolishPopup";
 import { TranslationPopup } from "./TranslationPopup";
@@ -155,5 +155,43 @@ describe("popup model selectors", () => {
       [],
       undefined
     );
+  });
+
+  it("keeps compact settings usable on resize and repolishes with the selected options", () => {
+    const media = { matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    vi.stubGlobal("matchMedia", () => media);
+    try {
+      const onClose = vi.fn();
+      render(<PolishPopup sourceText="hello" onClose={onClose} />);
+      const resize = media.addEventListener.mock.calls[0]![1];
+      media.matches = true;
+      act(() => resize());
+      expect(screen.queryByRole("combobox")).toBeNull();
+      const toggle = screen.getByRole("button", { name: "다듬기 설정" });
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: "바꾸기" })).toBeDisabled();
+      fireEvent.keyDown(window, { key: "Enter", metaKey: true });
+      expect(mocks.invoke).not.toHaveBeenCalledWith("hide_and_paste_text", expect.anything());
+      expect(screen.getByRole("combobox", { name: "상황" })).toHaveFocus();
+      fireEvent.change(screen.getByRole("combobox", { name: "채널" }), { target: { value: "email" } });
+      fireEvent.click(screen.getByRole("checkbox", { name: "더 짧게" }));
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(toggle).toHaveFocus();
+      expect(screen.getByRole("button", { name: "바꾸기" })).toBeEnabled();
+      expect(screen.getByText("동료와 논의 · 이메일")).toBeVisible();
+      fireEvent.click(toggle);
+      fireEvent.click(screen.getByRole("button", { name: "다시 다듬기" }));
+      expect(mocks.polish).toHaveBeenLastCalledWith("hello", "peer-discussion", "email", ["shorter"], undefined);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getByText("다듬어짐")).toBeVisible();
+      media.matches = false;
+      act(() => resize());
+      expect(screen.getByRole("combobox", { name: "채널" })).toHaveValue("email");
+      expect(screen.queryByRole("button", { name: "다듬기 설정" })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
