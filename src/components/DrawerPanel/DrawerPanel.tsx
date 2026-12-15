@@ -18,6 +18,7 @@ import {
   Spinner,
   Toast,
 } from "@/components/common";
+import type { AccessibilityControls } from "@/hooks/useAccessibility";
 import { SettingsPanel } from "@/components/Settings/SettingsPanel";
 import { GlossaryList } from "@/components/GlossaryManager/GlossaryList";
 import type { ClipboardItem, ClipboardChangedPayload } from "@/types";
@@ -62,7 +63,7 @@ function ShortcutHint({ keys, label, title }: { keys: string; label: string; tit
 }
 
 interface DrawerPanelProps {
-  hasAccessibility?: boolean | null;
+  access?: AccessibilityControls;
   onClose?: () => void;
   isStealthMode?: boolean;
   onTranslate?: (text: string) => void;
@@ -73,7 +74,7 @@ interface DrawerPanelProps {
 }
 
 export function DrawerPanel({
-  hasAccessibility,
+  access,
   onClose,
   isStealthMode,
   onTranslate,
@@ -198,6 +199,10 @@ export function DrawerPanel({
       clearPendingTimeouts();
     };
   }, [clearPendingTimeouts]);
+
+  useEffect(() => {
+    if (access?.error) setToast({ message: access.error, type: "error" });
+  }, [access?.error]);
 
   // Listen for postit_saved event from editor window
   useEffect(() => {
@@ -568,7 +573,8 @@ export function DrawerPanel({
 
   const isCollapsed = drawerMode === "collapsed";
   const showBackButton = currentView !== "history";
-  const hasExtraControls = monitors.length > 1 || hasAccessibility === false;
+  const needsPermission = access && (!access.granted || access.restartRequired);
+  const hasExtraControls = monitors.length > 1 || needsPermission;
   const countLabel = `${searchQuery ? "검색 결과 " : ""}${hasMore ? `${items.length} / ` : ""}${total}개`;
   const moreButton = (
     <Button variant="tinted" onClick={handleLoadMore} disabled={isLoading} className="tabular-nums">
@@ -669,22 +675,19 @@ export function DrawerPanel({
         )}
 
         {/* Accessibility warning */}
-        {hasAccessibility === false && (
+        {access && needsPermission && (
           <Button
             size="sm"
             variant="tinted"
             tone="orange"
             icon="warning"
             className="drawer-permission"
-            title="단축키(⌘CC, ⌘EE)를 쓰려면 접근성 권한이 필요합니다"
-            onClick={() => {
-              void invoke("open_accessibility_settings").catch((err) => {
-                console.error("Failed to open accessibility settings:", err);
-                setToast({ message: "접근성 설정을 열 수 없습니다", type: "error" });
-              });
-            }}
+            title={access.restartRequired ? "단축키를 시작하려면 TransClip을 다시 시작하세요"
+              : `단축키(⌘CC, ⌘EE)를 쓰려면 ${access.paneName} 권한이 필요합니다`}
+            loading={access.opening}
+            onClick={access.restartRequired ? access.restart : access.granted === undefined ? access.refresh : access.open}
           >
-            접근성 권한 필요
+            {access.restartRequired ? "TransClip 재시작" : access.granted === undefined ? "권한 다시 확인" : "접근성 권한 필요"}
           </Button>
         )}
 
@@ -826,7 +829,7 @@ export function DrawerPanel({
 
           {currentView === "settings" && (
             <div className="h-full">
-              <SettingsPanel />
+              <SettingsPanel access={access} />
             </div>
           )}
 

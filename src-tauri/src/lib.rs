@@ -311,11 +311,11 @@ pub fn run() {
 
             // Check accessibility permission before starting
             if hotkey::check_accessibility_permission() {
-                if let Err(e) = hotkey_manager.start() {
-                    log::error!("Failed to start hotkey manager: {}", e);
-                } else {
-                    log::info!("Hotkey manager started successfully");
-                }
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = hotkey_manager.start().await {
+                        log::error!("Failed to start hotkey manager: {}", e);
+                    }
+                });
             } else {
                 log::warn!("Accessibility permission not granted. Cmd+C+C hotkey will not work.");
                 log::info!("Please grant accessibility permission in System Settings > Privacy & Security > Accessibility");
@@ -329,12 +329,6 @@ pub fn run() {
                 log::error!("Failed to start clipboard monitor: {}", e);
             } else {
                 log::info!("Clipboard monitor started successfully");
-            }
-
-            // Show window on startup
-            if let Some(window) = app.get_webview_window("main") {
-                hotkey::show_window_at_position(&window);
-                log::info!("Window shown on startup");
             }
 
             Ok(())
@@ -383,7 +377,7 @@ pub fn run() {
             commands::settings::delete_ai_api_key,
             // System commands
             commands::system::check_accessibility_permission,
-            commands::system::request_accessibility_permission,
+            commands::system::show_startup_window,
             commands::system::start_hotkey_monitor,
             commands::system::open_accessibility_settings,
             commands::system::show_translation_popup,

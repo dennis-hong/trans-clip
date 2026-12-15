@@ -79,8 +79,6 @@ function mockBackend(settings: UserSettings) {
         return Promise.resolve(settings);
       case "get_chatgpt_status":
         return Promise.resolve({ signedIn: false, expired: false, email: null });
-      case "check_accessibility_permission":
-        return Promise.resolve({ granted: true });
       case "get_api_key":
       case "get_ai_api_key":
         return Promise.resolve({ exists: false });
@@ -104,6 +102,24 @@ describe("SettingsPanel", () => {
       isChatgptLoginPending: false,
       chatgptError: null,
     });
+  });
+
+  it("uses the shared permission guide and reflects grants while settings stays open", async () => {
+    mockBackend(makeSettings("bearer"));
+    const access = {
+      granted: false, paneName: "기기 제어 및 데이터 접근", usesPicker: false, onboarding: false,
+      restartRequired: false, opening: false, error: "", refresh: vi.fn(),
+      dismiss: vi.fn(), open: vi.fn(), restart: vi.fn(),
+    };
+    const { rerender } = render(<SettingsPanel access={access} />);
+    fireEvent.click(await screen.findByRole("button", { name: "시스템 설정에서 허용" }));
+    expect(access.open).toHaveBeenCalledOnce();
+    expect(screen.getByText(access.paneName)).toBeInTheDocument();
+    rerender(<SettingsPanel access={{ ...access, granted: true }} />);
+    expect(screen.getByText("허용됨")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "새로고침" }));
+    expect(access.refresh).toHaveBeenCalledOnce();
+    expect(invokeMock).not.toHaveBeenCalledWith("request_accessibility_permission");
   });
 
   it("keeps long model names available on the selector and labels the controls", async () => {

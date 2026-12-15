@@ -300,6 +300,7 @@ export interface SetApiKeyResponse {
  */
 export interface PermissionStatus {
   granted: boolean;
+  pane: "accessibility" | "deviceControl" | "appPicker";
 }
 
 /**

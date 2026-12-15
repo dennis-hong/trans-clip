@@ -80,6 +80,7 @@ function emit(eventName: string, payload: Record<string, unknown>) {
 describe("App", () => {
   beforeEach(() => {
     listeners.clear();
+    localStorage.clear();
     invokeMock.mockReset();
     listenMock.mockClear();
     hideMock.mockReset();
@@ -91,13 +92,107 @@ describe("App", () => {
 
     invokeMock.mockImplementation((command: string) => {
       if (command === "check_accessibility_permission") {
-        return Promise.resolve({ granted: true });
+        return Promise.resolve({ granted: true, pane: "accessibility" });
       }
+      if (command === "start_hotkey_monitor") return Promise.resolve(true);
       if (command === "move_to_monitor" || command === "set_drawer_mode") {
         return Promise.resolve(null);
       }
       return Promise.resolve(null);
     });
+  });
+
+  it("skips the guide when trusted and does not start monitoring twice on focus", async () => {
+    render(<App />);
+    await screen.findByTestId("drawer-panel");
+    await act(async () => { fireEvent.focus(window); });
+    expect(invokeMock).toHaveBeenCalledWith("show_startup_window", { onboarding: false });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "start_hotkey_monitor")).toHaveLength(1);
+    expect(invokeMock).not.toHaveBeenCalledWith("open_accessibility_settings");
+  });
+
+  it("waits for real permission after the native guide and restores the drawer on Continue", async () => {
+    let granted = false;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "check_accessibility_permission") return { granted, pane: "deviceControl" };
+      return command === "start_hotkey_monitor";
+    });
+    render(<App />);
+    expect(await screen.findByText("기기 제어 및 데이터 접근")).toBeInTheDocument();
+    expect(screen.getByText(/드래그하세요/)).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("show_startup_window", { onboarding: true });
+    expect(invokeMock).not.toHaveBeenCalledWith("open_accessibility_settings");
+    fireEvent.click(screen.getByRole("button", { name: "시스템 설정에서 허용하기" }));
+    expect(invokeMock).toHaveBeenCalledWith("open_accessibility_settings");
+    await act(async () => { fireEvent.focus(window); });
+    expect(screen.queryByText("허용 완료")).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith("start_hotkey_monitor");
+    granted = true;
+    fireEvent.focus(window);
+    expect(await screen.findByText("허용 완료")).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("start_hotkey_monitor");
+    fireEvent.click(screen.getByRole("button", { name: "계속" }));
+    expect(await screen.findByTestId("drawer-panel")).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("show_startup_window", { onboarding: false });
+  });
+
+  it("uses the app picker on newer macOS and remembers a deferral across restarts", async () => {
+    invokeMock.mockImplementation(async () => ({ granted: false, pane: "appPicker" }));
+    const first = render(<App />);
+    expect(await screen.findByText("시스템 및 앱 보호 무시")).toBeInTheDocument();
+    expect(screen.getByText(/＋를 누르고/)).toBeInTheDocument();
+    expect(screen.queryByText(/드래그/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "나중에 설정" }));
+    await screen.findByTestId("drawer-panel");
+    first.unmount();
+    render(<App />);
+    expect(await screen.findByTestId("drawer-panel")).toBeInTheDocument();
+    expect(invokeMock).not.toHaveBeenCalledWith("start_hotkey_monitor");
+  });
+
+  it("offers a restart only when the hotkey monitor cannot start after a grant", async () => {
+    let granted = false;
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "check_accessibility_permission" ? { granted, pane: "accessibility" } : false);
+    render(<App />);
+    await screen.findByText("손쉬운 사용");
+    granted = true;
+    fireEvent.focus(window);
+    const restart = await screen.findByRole("button", { name: "TransClip 재시작" });
+    expect(screen.queryByText("계속")).toBeNull();
+    expect(relaunchMock).not.toHaveBeenCalled();
+    fireEvent.click(restart);
+    expect(relaunchMock).toHaveBeenCalledOnce();
+  });
+
+  it("lets tray actions leave onboarding without reopening the drawer after close", async () => {
+    invokeMock.mockImplementation(async () => ({ granted: false, pane: "deviceControl" }));
+    render(<App />);
+    await screen.findByText("TransClip 시작하기");
+    act(() => { emit("open_settings", {}); });
+    fireEvent.click(await screen.findByTestId("drawer-close"));
+    await waitFor(() => expect(hideMock).toHaveBeenCalledOnce());
+    expect(screen.queryByText("TransClip 시작하기")).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith("show_startup_window", { onboarding: false });
+  });
+
+  it("leaves the guide retryable if macOS cannot open settings", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "open_accessibility_settings") throw new Error("Unavailable");
+        return { granted: false, pane: "accessibility" };
+      });
+      render(<App />);
+      const open = await screen.findByRole("button", { name: "시스템 설정에서 허용하기" });
+      fireEvent.click(open);
+      expect(await screen.findByRole("alert")).toHaveTextContent("시스템 설정을 열 수 없습니다");
+      expect(open).toBeEnabled();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(await screen.findByTestId("drawer-panel")).toBeInTheDocument();
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it("shows translation popup from double copy and hides window on close", async () => {

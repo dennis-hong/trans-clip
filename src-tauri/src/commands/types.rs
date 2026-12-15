@@ -421,6 +421,7 @@ pub struct SetApiKeyResponse {
 #[derive(Debug, Serialize)]
 pub struct PermissionStatus {
     pub granted: bool,
+    pub pane: &'static str,
 }
 
 #[derive(Debug, Deserialize)]

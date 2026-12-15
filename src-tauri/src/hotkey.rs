@@ -237,12 +237,17 @@ mod macos {
         fn CFRunLoopRun();
         fn CFRunLoopStop(run_loop: *mut c_void);
         fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+        fn CGEventTapIsEnabled(tap: *mut c_void) -> bool;
     }
 
     // Event field constants
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 
-    pub fn start_event_tap(app_handle: AppHandle, interval_ms: u64) -> Result<(), String> {
+    pub async fn start_event_tap(app_handle: AppHandle, interval_ms: u64) -> Result<(), String> {
+        // Startup and a webview permission refresh can race. Both must wait
+        // for the event tap itself, not just the creation of its thread.
+        static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = START.lock().await;
         if HOTKEY_ENABLED.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -250,15 +255,11 @@ mod macos {
         // Store app handle for callback use
         APP_HANDLE.get_or_init(|| app_handle);
         DOUBLE_PRESS_INTERVAL_MS.store(interval_ms, Ordering::SeqCst);
-        HOTKEY_ENABLED.store(true, Ordering::SeqCst);
-
-        // Spawn a thread for the event tap
-        thread::spawn(move || {
-            run_event_tap();
-        });
-
-        log::info!("Hotkey event tap started (interval: {}ms)", interval_ms);
-        Ok(())
+        let (ready, started) = tokio::sync::oneshot::channel();
+        thread::spawn(move || run_event_tap(ready));
+        started
+            .await
+            .map_err(|_| "Hotkey monitor failed to start".to_string())
     }
 
     pub fn stop_event_tap() {
@@ -382,7 +383,7 @@ mod macos {
         event
     }
 
-    fn run_event_tap() {
+    fn run_event_tap(ready: tokio::sync::oneshot::Sender<()>) {
         unsafe {
             // CGEventMaskBit for KeyDown (10) = 1 << 10 = 1024
             let event_mask: u64 = 1 << 10;
@@ -424,9 +425,12 @@ mod macos {
 
             CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
-
-            log::info!("CGEventTap is running");
-            CFRunLoopRun();
+            if CGEventTapIsEnabled(tap) {
+                HOTKEY_ENABLED.store(true, Ordering::SeqCst);
+                let _ = ready.send(());
+                log::info!("CGEventTap is running");
+                CFRunLoopRun();
+            }
 
             EVENT_TAP_PTR.store(0, Ordering::SeqCst);
             EVENT_RUN_LOOP_PTR.store(0, Ordering::SeqCst);
@@ -611,12 +615,12 @@ impl HotkeyManager {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn start(&self) -> Result<(), String> {
-        macos::start_event_tap(self.app_handle.clone(), self.double_press_interval_ms)
+    pub async fn start(&self) -> Result<(), String> {
+        macos::start_event_tap(self.app_handle.clone(), self.double_press_interval_ms).await
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn start(&self) -> Result<(), String> {
+    pub async fn start(&self) -> Result<(), String> {
         log::warn!("Hotkey monitoring is only supported on macOS");
         Ok(())
     }
@@ -654,34 +658,4 @@ pub fn check_accessibility_permission() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn check_accessibility_permission() -> bool {
     true
-}
-
-#[cfg(target_os = "macos")]
-pub fn request_accessibility_permission() {
-    use core_foundation::base::TCFType;
-    use core_foundation::boolean::CFBoolean;
-    use core_foundation::dictionary::CFDictionary;
-    use core_foundation::string::CFString;
-    use std::ffi::c_void;
-
-    #[link(name = "ApplicationServices", kind = "framework")]
-    extern "C" {
-        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
-    }
-
-    unsafe {
-        // Create options dictionary with kAXTrustedCheckOptionPrompt = true
-        // This will show the system prompt to add the app to accessibility
-        let key = CFString::new("AXTrustedCheckOptionPrompt");
-        let value = CFBoolean::true_value();
-        let options = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), value.as_CFType())]);
-
-        // This call will trigger the system prompt
-        AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef() as *const c_void);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn request_accessibility_permission() {
-    // No-op on other platforms
 }

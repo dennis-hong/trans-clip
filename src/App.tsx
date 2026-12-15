@@ -2,6 +2,8 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { AccessibilityOnboarding } from "@/components/AccessibilityOnboarding";
+import { useAccessibility } from "@/hooks/useAccessibility";
 import { DrawerPanel } from "@/components/DrawerPanel";
 import { TranslationPopup } from "@/components/TranslationPopup";
 import { PolishPopup } from "@/components/PolishPopup";
@@ -17,13 +19,12 @@ function isPopupTextMode(mode: PopupMode): mode is "translate" | "polish" {
 function App() {
   const [popupMode, setPopupMode] = useState<PopupMode>("none");
   const [sourceText, setSourceText] = useState<string | null>(null);
-  const [hasAccessibility, setHasAccessibility] = useState<boolean | null>(null);
+  const access = useAccessibility(popupMode !== "none");
   const [openedFromHistory, setOpenedFromHistory] = useState(false);
   const [openSettingsSignal, setOpenSettingsSignal] = useState(0);
   const [savedMonitorIndex, setSavedMonitorIndex] = useState<number | null>(null);
   const [popupPreferredHeight, setPopupPreferredHeight] = useState<number | null>(null);
   const [isPopupAutoHeightEnabled, setIsPopupAutoHeightEnabled] = useState(true);
-  const hotkeyStartRequestedRef = useRef(false);
   const popupModeRef = useRef<PopupMode>("none");
   const popupAutoHeightEnabledRef = useRef(true);
   const previousPopupModeRef = useRef<PopupMode>("none");
@@ -52,67 +53,11 @@ function App() {
     });
   }, []);
 
-  // Check accessibility permission on mount and start hotkey monitoring as soon as granted.
-  // Uses exponential backoff: 2s → 4s → 8s → ... → 30s max, stops after 3 minutes
-  useEffect(() => {
-    if (hasAccessibility === true) return;
-
-    let timeoutId: ReturnType<typeof setTimeout>;
-    let elapsedMs = 0;
-    const MAX_POLL_MS = 3 * 60 * 1000; // Stop polling after 3 minutes
-    const MAX_INTERVAL_MS = 30_000;
-    let currentInterval = 2000;
-
-    const checkPermission = async () => {
-      try {
-        const result = await invoke<{ granted: boolean }>("check_accessibility_permission");
-        setHasAccessibility(result.granted);
-
-        // Start hotkey monitoring immediately once permission is granted.
-        if (result.granted) {
-          if (!hotkeyStartRequestedRef.current) {
-            hotkeyStartRequestedRef.current = true;
-            void invoke<boolean>("start_hotkey_monitor").catch((err) => {
-              console.error("Failed to start hotkey monitor after permission grant:", err);
-              hotkeyStartRequestedRef.current = false;
-            });
-          }
-          return;
-        }
-      } catch (err) {
-        console.error("Failed to check accessibility permission:", err);
-        setHasAccessibility(false);
-      }
-
-      elapsedMs += currentInterval;
-      if (elapsedMs < MAX_POLL_MS) {
-        currentInterval = Math.min(currentInterval * 2, MAX_INTERVAL_MS);
-        timeoutId = setTimeout(checkPermission, currentInterval);
-      }
-    };
-
-    checkPermission();
-    return () => clearTimeout(timeoutId);
-  }, [hasAccessibility]);
-
   const openSettingsFromMenu = useCallback(() => {
     setSourceText(null);
     setOpenedFromHistory(false);
     setPopupMode("history");
     setOpenSettingsSignal((prev) => prev + 1);
-  }, []);
-
-  // Position window at bottom on mount
-  useEffect(() => {
-    const positionWindow = async () => {
-      try {
-        const monitorIndex = await invoke<number>("get_current_monitor_index");
-        await invoke("move_to_monitor", { monitorIndex, anchor: "bottom" });
-      } catch (err) {
-        console.error("Failed to position window:", err);
-      }
-    };
-    positionWindow();
   }, []);
 
   // Check for updates once at startup (non-blocking)
@@ -400,30 +345,14 @@ function App() {
     );
   }
 
-  // History mode: show drawer panel with close handler
-  if (popupMode === "history") {
-    return (
-      <div className="h-screen w-full overflow-hidden bg-transparent">
-        <DrawerPanel 
-          hasAccessibility={hasAccessibility} 
-          onClose={handleCloseHistory}
-          isStealthMode={true}
-          onTranslate={handleTranslateFromHistory}
-          onPolish={handlePolishFromHistory}
-          openSettingsSignal={openSettingsSignal}
-          savedMonitorIndex={savedMonitorIndex}
-          onMonitorChange={setSavedMonitorIndex}
-        />
-      </div>
-    );
-  }
+  if (access.onboarding === null) return null;
+  if (access.onboarding) return <AccessibilityOnboarding access={access} />;
 
-  // Default (none): should not render as window is hidden
-  // But if somehow visible, show drawer panel
+  // History and the hidden drawer share the same view.
   return (
     <div className="h-screen w-full overflow-hidden bg-transparent">
-      <DrawerPanel 
-        hasAccessibility={hasAccessibility} 
+      <DrawerPanel
+        access={access}
         onClose={handleCloseHistory}
         isStealthMode={true}
         onTranslate={handleTranslateFromHistory}

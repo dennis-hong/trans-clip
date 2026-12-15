@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
+import type { AccessibilityControls } from "@/hooks/useAccessibility";
 import { useSettingsStore, useUpdateStore } from "@/store";
 import { ApiKeyInput } from "./ApiKeyInput";
 import { ChatGptLogin } from "./ChatGptLogin";
@@ -18,7 +19,6 @@ import type {
   AiModelProfile,
   AiProviderConfig,
   EndpointMode,
-  PermissionStatus,
   ProviderKind,
 } from "@/types";
 
@@ -35,7 +35,7 @@ function providerKeyAccount(provider: AiProviderConfig) {
     : `provider:${provider.id}`;
 }
 
-export function SettingsPanel() {
+export function SettingsPanel({ access }: { access?: AccessibilityControls }) {
   const {
     settings,
     fetchSettings,
@@ -67,7 +67,6 @@ export function SettingsPanel() {
     clearError: clearUpdateError,
   } = useUpdateStore();
 
-  const [accessibilityGranted, setAccessibilityGranted] = useState<boolean | null>(null);
   const [providerBaseUrls, setProviderBaseUrls] = useState<Record<string, string>>({});
   const [newModelProviderId, setNewModelProviderId] = useState("");
   const [newModelDisplayName, setNewModelDisplayName] = useState("");
@@ -82,18 +81,6 @@ export function SettingsPanel() {
   const keyGroup = useRef<HTMLDivElement>(null);
   const advancedToggle = useRef<HTMLButtonElement>(null);
   const returnTo = useRef<{ opener: HTMLButtonElement; top: number } | null>(null);
-  const accessibilityCheckTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isMountedRef = useRef(true);
-
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      if (accessibilityCheckTimeoutRef.current) {
-        clearTimeout(accessibilityCheckTimeoutRef.current);
-      }
-    };
-  }, []);
 
   const openAdvanced = (opener: HTMLButtonElement, account?: string) => {
     returnTo.current = { opener, top: scroller.current?.scrollTop ?? 0 };
@@ -122,24 +109,10 @@ export function SettingsPanel() {
     control?.scrollIntoView?.({ block: "nearest" });
   }, [advanced]);
 
-  const checkAccessibilityStatus = async (): Promise<boolean> => {
-    try {
-      const status = await invoke<PermissionStatus>("check_accessibility_permission");
-      if (isMountedRef.current) {
-        setAccessibilityGranted(status.granted);
-      }
-      return status.granted;
-    } catch (err) {
-      console.error("Failed to check accessibility:", err);
-      return false;
-    }
-  };
-
   useEffect(() => {
     fetchSettings();
     fetchApiKeyStatus();
     void fetchChatgptStatus();
-    checkAccessibilityStatus();
     void initCurrentVersion();
   }, [fetchSettings, fetchApiKeyStatus, fetchChatgptStatus, initCurrentVersion]);
 
@@ -275,33 +248,6 @@ export function SettingsPanel() {
 
   const handlePasteDelayChange = (value: number) => {
     updateSettings({ pasteDelayMs: value });
-  };
-
-  const handleRequestAccessibility = async () => {
-    try {
-      await invoke("request_accessibility_permission");
-      if (accessibilityCheckTimeoutRef.current) {
-        clearTimeout(accessibilityCheckTimeoutRef.current);
-      }
-      accessibilityCheckTimeoutRef.current = setTimeout(() => {
-        void (async () => {
-          if (!isMountedRef.current) {
-            return;
-          }
-          const granted = await checkAccessibilityStatus();
-          if (!granted || !isMountedRef.current) {
-            return;
-          }
-          try {
-            await invoke<boolean>("start_hotkey_monitor");
-          } catch (err) {
-            console.error("Failed to start hotkey monitor after permission grant:", err);
-          }
-        })();
-      }, 1000);
-    } catch (err) {
-      console.error("Failed to request accessibility:", err);
-    }
   };
 
   const handleCheckForUpdate = async () => {
@@ -534,24 +480,29 @@ export function SettingsPanel() {
               />
             </SettingsRow>
 
-            <SettingsRow title="접근성 권한" description="더블 프레스 감지에 필요합니다.">
-              {accessibilityGranted === true && (
-                <Badge tone="green" icon="check">
-                  허용됨
-                </Badge>
-              )}
-              {accessibilityGranted === false && <Badge tone="orange">필요</Badge>}
-              {accessibilityGranted === false && (
-                <Button size="sm" variant="primary" onClick={handleRequestAccessibility}>
-                  허용
-                </Button>
-              )}
-              {accessibilityGranted === true && (
-                <Button size="sm" onClick={() => void checkAccessibilityStatus()}>
-                  새로고침
-                </Button>
-              )}
-            </SettingsRow>
+            {access && (
+              <SettingsRow
+                title={access.paneName}
+                description={access.restartRequired
+                  ? "권한이 허용됐지만 단축키를 시작하지 못했습니다."
+                  : "단축키 감지와 자동 붙여넣기에 필요합니다."}
+              >
+                {access.granted ? (
+                  <Badge tone="green" icon="check">허용됨</Badge>
+                ) : (
+                  <Badge tone="orange">{access.granted === false ? "필요" : "확인 필요"}</Badge>
+                )}
+                {access.restartRequired ? (
+                  <Button size="sm" variant="primary" onClick={access.restart}>TransClip 재시작</Button>
+                ) : access.granted === false ? (
+                  <Button size="sm" variant="primary" loading={access.opening} onClick={access.open}>
+                    시스템 설정에서 허용
+                  </Button>
+                ) : (
+                  <Button size="sm" onClick={access.refresh}>새로고침</Button>
+                )}
+              </SettingsRow>
+            )}
           </SettingsSection>
 
           <SettingsSection title="정보">

@@ -221,13 +221,21 @@ describe("DrawerPanel history actions", () => {
       ? Promise.resolve(Array.from({ length: 6 }, (_, i) => ({ name: "Display " + i })))
       : original(command, args));
     const onClose = vi.fn();
-    await renderPanel({ hasAccessibility: false, onClose });
+    const open = vi.fn();
+    await renderPanel({
+      access: {
+        granted: false, paneName: "손쉬운 사용", usesPicker: false, onboarding: false,
+        restartRequired: false, opening: false, error: "", refresh: vi.fn(),
+        dismiss: vi.fn(), open, restart: vi.fn(),
+      },
+      onClose,
+    });
     const menu = await screen.findByRole("combobox", { name: "모니터 선택" });
     fireEvent.change(menu, { target: { value: "5" } });
     await waitFor(() => expect(menu).toHaveValue("5"));
     expect(invokeMock).toHaveBeenCalledWith("move_to_monitor", { monitorIndex: 5, anchor: "bottom" });
     fireEvent.click(screen.getByRole("button", { name: "접근성 권한 필요" }));
-    expect(invokeMock).toHaveBeenCalledWith("open_accessibility_settings");
+    expect(open).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "닫기 (ESC)" }));
     expect(onClose).toHaveBeenCalledOnce();
   });

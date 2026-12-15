@@ -13,6 +13,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+cc = "1"
 
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png"] }
@@ -53,3 +54,8 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# Stripping host proc-macro dylibs can misalign their LINKEDIT data on macOS 27.
+# Keep the packaged application stripped.
+[profile.release.build-override]
+strip = "none"
