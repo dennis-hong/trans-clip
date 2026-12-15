@@ -13,7 +13,7 @@ concurrency:
 jobs:
   checks:
     name: Lint, Test, Build
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
 
     steps:
