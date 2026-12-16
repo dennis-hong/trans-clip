@@ -481,7 +481,7 @@ pub async fn access_token(http: &reqwest::Client) -> Result<String, AiError> {
     let missing = || {
         AiError::new(
             AiErrorCode::MissingApiKey,
-            "ChatGPT 로그인이 필요합니다. 설정 > Provider 연결에서 OpenAI를 'ChatGPT 로그인'으로 로그인해 주세요.",
+            "설정 → AI 연결에서 ChatGPT로 로그인해 주세요.",
         )
     };
     let credential = load_credential()

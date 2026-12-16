@@ -91,12 +91,14 @@ async fn resolve_ai_request(
             .await
             .map_err(map_ai_error)?
     } else {
-        keychain::resolve_ai_api_key(&provider_config, &settings.api_key).ok_or_else(|| {
-            translate_error(
-                "INVALID_API_KEY",
-                "API key is not configured for the selected provider.",
-            )
-        })?
+        keychain::provider_key(provider_config.provider_kind, settings)
+            .map_err(|err| translate_error("INVALID_API_KEY", err))?
+            .ok_or_else(|| {
+                translate_error(
+                    "INVALID_API_KEY",
+                    "설정에서 AI 연결을 선택하고 이 서비스의 API 키를 등록해 주세요.",
+                )
+            })?
     };
 
     let max_output_tokens = model_profile.max_output_tokens;
@@ -152,6 +154,7 @@ pub async fn polish(
 
     let db = &state.db;
     let settings = db.get_settings().await.map_err(|e| e.to_string())?;
+    settings.allow_ai_request(&text)?;
 
     // Detect language
     let detected_lang = detect_language(&text);
@@ -249,6 +252,7 @@ pub async fn polish_stream(
 
     let db = &state.db;
     let settings = db.get_settings().await.map_err(|e| e.to_string())?;
+    settings.allow_ai_request(&text)?;
 
     // Detect language
     let detected_lang = detect_language(&text);

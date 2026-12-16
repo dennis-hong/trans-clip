@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { useSettingsStore } from "@/store";
 
 type TauriListenEvent = {
   payload: Record<string, unknown>;
@@ -80,7 +81,7 @@ function emit(eventName: string, payload: Record<string, unknown>) {
 describe("App", () => {
   beforeEach(() => {
     listeners.clear();
-    localStorage.clear();
+    useSettingsStore.setState(useSettingsStore.getInitialState());
     invokeMock.mockReset();
     listenMock.mockClear();
     hideMock.mockReset();
@@ -111,11 +112,47 @@ describe("App", () => {
     expect(invokeMock).not.toHaveBeenCalledWith("open_accessibility_settings");
   });
 
+  it("offers AI setup on a fresh install even with access granted and saves the chosen key", async () => {
+    const settings = {
+      preferredModelProfileId: "anthropic:claude-haiku-5-5",
+      aiProviderConfigs: [{ id: "google", providerKind: "google", authScheme: "x_goog_api_key" }],
+      aiModelProfiles: [{ id: "google:gemini-3.8-flash", providerConfigId: "google", displayName: "Gemini 3.8 Flash" }],
+    };
+    let newInstall = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "needs_onboarding": return newInstall;
+        case "complete_onboarding": newInstall = false; return;
+        case "check_accessibility_permission": return { granted: true, pane: "accessibility" };
+        case "start_hotkey_monitor": return true;
+        case "get_settings": return settings;
+        case "get_chatgpt_status": return { signedIn: false };
+        case "get_ai_api_key": return { exists: false };
+        case "set_ai_api_key": return { success: true };
+        case "set_ai_connection": return { ...settings, preferredModelProfileId: "google:gemini-3.8-flash" };
+      }
+    });
+    const first = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "API 키" }));
+    expect(invokeMock).not.toHaveBeenCalledWith("open_accessibility_settings");
+    fireEvent.click(screen.getByRole("button", { name: "Gemini" }));
+    fireEvent.click(screen.getByRole("button", { name: "Gemini 키 발급" }));
+    expect(invokeMock).toHaveBeenCalledWith("open_api_key_page", { request: { provider: "google" } });
+    fireEvent.change(screen.getByLabelText("Gemini API 키"), { target: { value: "example-only-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "저장하고 사용" }));
+    fireEvent.click(await screen.findByRole("button", { name: "TransClip 시작하기" }));
+    await screen.findByTestId("drawer-panel");
+    expect(invokeMock).toHaveBeenCalledWith("complete_onboarding");
+    first.unmount();
+    render(<App />);
+    expect(await screen.findByTestId("drawer-panel")).toBeInTheDocument();
+  });
+
   it("waits for real permission after the native guide and restores the drawer on Continue", async () => {
     let granted = false;
     invokeMock.mockImplementation(async (command: string) => {
       if (command === "check_accessibility_permission") return { granted, pane: "deviceControl" };
-      return command === "start_hotkey_monitor";
+      return command === "needs_onboarding" || command === "start_hotkey_monitor";
     });
     render(<App />);
     expect(await screen.findByText("기기 제어 및 데이터 접근")).toBeInTheDocument();
@@ -132,16 +169,27 @@ describe("App", () => {
     expect(await screen.findByText("허용 완료")).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith("start_hotkey_monitor");
     fireEvent.click(screen.getByRole("button", { name: "계속" }));
+    expect(await screen.findByText("AI 연결 방식을 선택하세요")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "나중에 설정" }));
+    expect(invokeMock).toHaveBeenCalledWith("complete_onboarding");
     expect(await screen.findByTestId("drawer-panel")).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith("show_startup_window", { onboarding: false });
   });
 
   it("uses the app picker on newer macOS and remembers a deferral across restarts", async () => {
-    invokeMock.mockImplementation(async () => ({ granted: false, pane: "appPicker" }));
+    let firstRun = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_accessibility_permission") return { granted: false, pane: "appPicker" };
+      if (cmd === "needs_onboarding") return firstRun;
+      if (cmd === "complete_onboarding") firstRun = false;
+      return null;
+    });
     const first = render(<App />);
     expect(await screen.findByText("시스템 및 앱 보호 무시")).toBeInTheDocument();
     expect(screen.getByText(/＋를 누르고/)).toBeInTheDocument();
     expect(screen.queryByText(/드래그/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "이 단계 건너뛰기" }));
+    expect(await screen.findByText("AI 연결 방식을 선택하세요")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "나중에 설정" }));
     await screen.findByTestId("drawer-panel");
     first.unmount();
@@ -153,7 +201,7 @@ describe("App", () => {
   it("offers a restart only when the hotkey monitor cannot start after a grant", async () => {
     let granted = false;
     invokeMock.mockImplementation(async (cmd: string) =>
-      cmd === "check_accessibility_permission" ? { granted, pane: "accessibility" } : false);
+      cmd === "check_accessibility_permission" ? { granted, pane: "accessibility" } : cmd === "needs_onboarding");
     render(<App />);
     await screen.findByText("손쉬운 사용");
     granted = true;
@@ -166,7 +214,8 @@ describe("App", () => {
   });
 
   it("lets tray actions leave onboarding without reopening the drawer after close", async () => {
-    invokeMock.mockImplementation(async () => ({ granted: false, pane: "deviceControl" }));
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "needs_onboarding" ? true : { granted: false, pane: "deviceControl" });
     render(<App />);
     await screen.findByText("TransClip 시작하기");
     act(() => { emit("open_settings", {}); });
@@ -180,6 +229,7 @@ describe("App", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "needs_onboarding") return true;
         if (cmd === "open_accessibility_settings") throw new Error("Unavailable");
         return { granted: false, pane: "accessibility" };
       });

@@ -5,6 +5,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Event as TauriEvent } from "@tauri-apps/api/event";
 import { useClipboardStore } from "@/store";
 import { useWindowDrag } from "@/hooks/useWindowDrag";
+import { useImageSettings } from "@/hooks/useImageSettings";
+import "./ImageClips.css";
+import { ImageClipCard, ImagePreview } from "./ImageClipCard";
 import { PostItCard, POSTIT_CARD_WIDTH } from "./PostItCard";
 import { CreatePostItCard } from "./CreatePostItCard";
 import { ShortcutsPopover } from "./ShortcutsPopover";
@@ -12,16 +15,42 @@ import {
   Button,
   Icon,
   IconButton,
-  Kbd,
   Segmented,
   Select,
   Spinner,
   Toast,
 } from "@/components/common";
 import type { AccessibilityControls } from "@/hooks/useAccessibility";
+import { UpdateBadge, UpgradeNotice } from "@/components/Settings/UpdatePanel";
 import { SettingsPanel } from "@/components/Settings/SettingsPanel";
 import { GlossaryList } from "@/components/GlossaryManager/GlossaryList";
-import type { ClipboardItem, ClipboardChangedPayload } from "@/types";
+import type { ClipboardItem, ClipboardChangedPayload, TextClip, ClipFilter } from "@/types";
+
+const appIcon = new URL("../../../src-tauri/icons/128x128@2x.png", import.meta.url).href;
+const filters: { value: ClipFilter; label: string }[] = [
+  { value: "all", label: "전체" },
+  { value: "text", label: "텍스트" },
+  { value: "image", label: "이미지" },
+];
+
+function ImageCapturePrompt({ empty }: { empty: boolean }) {
+  const { settings, update, busy, error, reload } = useImageSettings();
+  if (!settings && !error) return <Spinner size={16} />;
+  if (settings?.enabled && !empty) return null;
+  return (
+    <div className={`flex shrink-0 flex-col items-center justify-center gap-2 text-center text-body text-label-2 ${empty ? "flex-1" : "w-[204px]"}`}>
+      {error && <span role="alert">{error}</span>}
+      {!settings ? <Button onClick={reload}>다시 시도</Button> : settings.enabled ? (
+        <><span>복사한 이미지가 여기에 표시됩니다.</span><span className="text-sub">⌃⇧⌘4로 화면 일부를 복사해 보세요.</span></>
+      ) : (
+        <>
+          <span className="reading">복사한 이미지와 스크린샷을 이 Mac에 저장할까요?</span>
+          <Button variant="primary" loading={busy} onClick={() => void update(true)}>이미지 기록 켜기</Button>
+        </>
+      )}
+    </div>
+  );
+}
 
 interface MonitorInfo {
   name: string | null;
@@ -52,37 +81,32 @@ function isTypingTarget(target: EventTarget | null): boolean {
   );
 }
 
-function ShortcutHint({ keys, label, title }: { keys: string; label: string; title: string }) {
-  return (
-    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap" title={title}>
-      <Kbd>{keys}</Kbd>
-      {/* Labels give way to the keycaps when the window is narrow. */}
-      <span className="hidden lg:inline">{label}</span>
-    </span>
-  );
-}
-
 interface DrawerPanelProps {
+  active?: boolean;
   access?: AccessibilityControls;
   onClose?: () => void;
   isStealthMode?: boolean;
   onTranslate?: (text: string) => void;
   onPolish?: (text: string) => void;
   openSettingsSignal?: number;
+  settingsPage?: "ai" | "general";
   savedMonitorIndex?: number | null;
   onMonitorChange?: (index: number) => void;
 }
 
 export function DrawerPanel({
+  active = true,
   access,
   onClose,
   isStealthMode,
   onTranslate,
   onPolish,
   openSettingsSignal,
+  settingsPage = "ai",
   savedMonitorIndex,
   onMonitorChange,
 }: DrawerPanelProps) {
+  const [initialPage, setInitialPage] = useState<"ai" | "general">("ai");
   const [currentView, setCurrentView] = useState<DrawerView>("history");
   const [drawerMode, setDrawerMode] = useState<DrawerMode>("expanded");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
@@ -129,9 +153,24 @@ export function DrawerPanel({
   }, []);
 
   const {
-    items, total, hasMore, isLoading, historyError, historyQuery: searchQuery,
+    items, total, hasMore, isLoading, filter, historyError, historyQuery: searchQuery,
     fetchHistory, refreshHistory, loadMoreHistory, deleteItem, togglePin,
   } = useClipboardStore();
+
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const preview = items.find((item) => item.id === previewId);
+  const changeFilter = (value: ClipFilter) => {
+    if (scrollRef.current) scrollRef.current.scrollLeft = 0;
+    nextPageRef.current = null;
+    void fetchHistory({ filter: value, searchQuery: searchQuery || undefined });
+  };
+
+  const checkNotice = useCallback(() => {
+    void invoke<string | null>("take_capture_notice").then((message) => {
+      if (message) setToast({ type: "error", message });
+    }).catch(() => {});
+  }, []);
 
   const loadMonitors = useCallback(async () => {
     try {
@@ -174,8 +213,14 @@ export function DrawerPanel({
 
   // Enter the loading state before painting a provisional count of zero.
   useLayoutEffect(() => {
-    void fetchHistory();
-  }, [fetchHistory]);
+    if (active) {
+      void fetchHistory({ filter: "all" });
+    } else {
+      setPreviewId(null);
+      setCurrentView("history");
+      setToast(null);
+    }
+  }, [active, fetchHistory]);
 
   useEffect(() => {
     loadMonitors();
@@ -260,15 +305,17 @@ export function DrawerPanel({
   // Listen for clipboard changes (debounced to avoid redundant fetches)
   const clipboardDebounceRef = useRef<ReturnType<typeof setTimeout>>();
   useEffect(() => {
+    if (!active) return;
+    checkNotice();
     const unlisten = listen<ClipboardChangedPayload>("clipboard_changed", () => {
       clearTimeout(clipboardDebounceRef.current);
-      clipboardDebounceRef.current = setTimeout(() => void refreshHistory(), 100);
+      clipboardDebounceRef.current = setTimeout(() => { checkNotice(); void refreshHistory(); }, 100);
     });
     return () => {
       clearTimeout(clipboardDebounceRef.current);
       unlisten.then((fn) => fn());
     };
-  }, [refreshHistory]);
+  }, [active, checkNotice, refreshHistory]);
 
   // Handler for creating new post-it (defined before keyboard shortcuts useEffect)
   const handleCreateNewItem = useCallback(async () => {
@@ -282,9 +329,40 @@ export function DrawerPanel({
     }
   }, []);
 
+  const handleSaveImage = async (id: string) => {
+    if (savingId !== null) return;
+    setSavingId(id);
+    setToast(null);
+    try {
+      const saved = await invoke<boolean>("save_clip_image", { id });
+      if (saved) setToast({ type: "success", message: "PNG 파일로 저장했습니다." });
+    } catch (error) {
+      setToast({ type: "error", message: typeof error === "string" ? error : "이미지를 저장하지 못했습니다." });
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handleCopy = useCallback(async (item: ClipboardItem) => {
+    try {
+      if (item.kind === "image") await invoke("copy_clip_image", { id: item.id, paste: false });
+      else if (item.protected) await invoke("copy_protected_clip", { id: item.id, paste: false });
+      else await invoke("set_clipboard", { text: item.content });
+      setToast({ message: "클립보드에 복사됨!", type: "success" });
+      // In stealth mode, close after copying
+      if (isStealthMode && onClose) {
+        scheduleTimeout(() => onClose(), 300);
+      }
+    } catch (err) {
+      console.error("Failed to copy:", err);
+      setToast({ message: typeof err === "string" ? err : "복사 실패", type: "error" });
+    }
+  }, [isStealthMode, onClose, scheduleTimeout]);
+
   // Keyboard shortcuts for monitor switching (Alt+1, Alt+2, Alt+3)
   // and quick selection (number keys 1-9) and ESC to close
   useEffect(() => {
+    if (!active) return;
     const handleKeyDown = async (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || document.querySelector('[aria-modal="true"]')) return;
       // ESC key - close the panel (in stealth mode)
@@ -351,8 +429,16 @@ export function DrawerPanel({
           if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
             e.preventDefault();
             if (scrollRef.current) {
+              const cards = Array.from(scrollRef.current.querySelectorAll<HTMLButtonElement>("[data-history-card]"));
+              const current = cards.findIndex((card) => card === document.activeElement);
               const scrollAmount = POSTIT_CARD_WIDTH + CARD_GAP;
               const direction = e.key === "ArrowLeft" ? -1 : 1;
+              const next = cards[current < 0 ? 0 : current + direction];
+              if (next) next.focus({ preventScroll: true });
+              if (next?.scrollIntoView) {
+                next.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+                return;
+              }
               scrollRef.current.scrollBy({
                 left: scrollAmount * direction,
                 behavior: "smooth",
@@ -378,15 +464,17 @@ export function DrawerPanel({
           const item = sortedItems[itemIndex];
           if (!item) return;
 
+          if ((item.kind === "image" || item.protected) && (e.shiftKey || e.ctrlKey)) return;
+
           // Shift + number: Translate
-          if (e.shiftKey && !e.metaKey && !e.ctrlKey && onTranslate) {
+          if (e.shiftKey && !e.metaKey && !e.ctrlKey && item.kind === "text" && onTranslate) {
             e.preventDefault();
             onTranslate(item.content);
             return;
           }
 
           // Ctrl + number: Polish (using Ctrl instead of Alt because Alt+number is for monitor switching)
-          if (e.ctrlKey && !e.metaKey && !e.shiftKey && onPolish) {
+          if (e.ctrlKey && !e.metaKey && !e.shiftKey && item.kind === "text" && onPolish) {
             e.preventDefault();
             onPolish(item.content);
             return;
@@ -395,16 +483,7 @@ export function DrawerPanel({
           // Number keys without modifiers: quick copy
           if (!e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
             e.preventDefault();
-            invoke("set_clipboard", { text: item.content }).then(() => {
-              setToast({ message: "클립보드에 복사됨!", type: "success" });
-              // In stealth mode, close after copying
-              if (isStealthMode && onClose) {
-                scheduleTimeout(() => onClose(), 300);
-              }
-            }).catch((err) => {
-              console.error("Failed to copy:", err);
-              setToast({ message: "복사 실패", type: "error" });
-            });
+            void handleCopy(item);
           }
         }
       }
@@ -412,7 +491,7 @@ export function DrawerPanel({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [monitors.length, currentView, sortedItems, isStealthMode, onClose, onTranslate, onPolish, handleCreateNewItem, scheduleTimeout, setCurrentMonitor]);
+  }, [active, handleCopy, monitors.length, currentView, sortedItems, isStealthMode, onClose, onTranslate, onPolish, handleCreateNewItem, scheduleTimeout, setCurrentMonitor]);
 
   const updateDrawerMode = useCallback(async (mode: DrawerMode) => {
     setDrawerMode(mode);
@@ -435,22 +514,13 @@ export function DrawerPanel({
     }
   }, [scheduleTimeout]);
 
-  const handleCopy = useCallback(async (item: ClipboardItem) => {
-    try {
-      await invoke("set_clipboard", { text: item.content });
-      setToast({ message: "클립보드에 복사됨!", type: "success" });
-      // In stealth mode, close after copying
-      if (isStealthMode && onClose) {
-        scheduleTimeout(() => onClose(), 300);
-      }
-    } catch (err) {
-      console.error("Failed to copy:", err);
-      setToast({ message: "복사 실패", type: "error" });
-    }
-  }, [isStealthMode, onClose, scheduleTimeout]);
-
   const handlePaste = useCallback(async (item: ClipboardItem) => {
     try {
+      if (item.kind === "image" || item.protected) {
+        // Rust hides and notifies the drawer before the webview can suspend.
+        await invoke(item.kind === "image" ? "copy_clip_image" : "copy_protected_clip", { id: item.id, paste: true });
+        return;
+      }
       const response = await invoke<{ success: boolean; error?: { message?: string } }>("paste_text", {
         text: item.content,
       });
@@ -467,8 +537,8 @@ export function DrawerPanel({
         });
       }
     } catch (err) {
-      console.error("Failed to paste:", err);
-      setToast({ message: "붙여넣기 실패", type: "error" });
+      if (item.kind === "text") console.error("Failed to paste:", err);
+      setToast({ message: typeof err === "string" ? err : "붙여넣기 실패", type: "error" });
     }
   }, [isStealthMode, onClose, scheduleTimeout]);
 
@@ -486,13 +556,13 @@ export function DrawerPanel({
     [togglePin]
   );
 
-  const handleTranslateItem = useCallback((item: ClipboardItem) => {
+  const handleTranslateItem = useCallback((item: TextClip) => {
     if (onTranslate) {
       onTranslate(item.content);
     }
   }, [onTranslate]);
 
-  const handlePolishItem = useCallback((item: ClipboardItem) => {
+  const handlePolishItem = useCallback((item: TextClip) => {
     if (onPolish) {
       onPolish(item.content);
     }
@@ -539,7 +609,9 @@ export function DrawerPanel({
     }
   };
 
-  const handleOpenSettings = useCallback(async () => {
+  const handleOpenSettings = useCallback(async (page: "ai" | "general" = "ai") => {
+    setInitialPage(page);
+    setPreviewId(null);
     setCurrentView("settings");
     await updateDrawerMode("full");
   }, [updateDrawerMode]);
@@ -560,8 +632,8 @@ export function DrawerPanel({
       return;
     }
 
-    void handleOpenSettings();
-  }, [openSettingsSignal, handleOpenSettings]);
+    void handleOpenSettings(settingsPage);
+  }, [openSettingsSignal, settingsPage, handleOpenSettings]);
 
 
   // Horizontal scroll with mouse wheel
@@ -570,6 +642,8 @@ export function DrawerPanel({
       scrollRef.current.scrollLeft += e.deltaY;
     }
   };
+
+  if (!active) return null;
 
   const isCollapsed = drawerMode === "collapsed";
   const showBackButton = currentView !== "history";
@@ -582,11 +656,18 @@ export function DrawerPanel({
     </Button>
   );
 
+  // A modal dialog is in the top layer, so its feedback must be inside it.
+  const feedback = toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />;
   return (
     <div className="panel">
-      {/* Toast */}
-      {toast && (
-        <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />
+      {preview?.kind === "image" && currentView === "history" ? (
+        <ImagePreview key={preview.id} item={preview} onCopy={handleCopy}
+          onSave={handleSaveImage} savingId={savingId} feedback={feedback}
+          onPaste={isStealthMode ? handlePaste : undefined} onTogglePin={handleTogglePin}
+          onClose={() => setPreviewId(null)} />
+      ) : feedback}
+      {active && access && currentView === "history" && (
+        <UpgradeNotice access={access} onConnect={() => void handleOpenSettings()} />
       )}
 
       <div className="grabber" aria-hidden="true" />
@@ -608,6 +689,13 @@ export function DrawerPanel({
             <h1 className="text-title text-label">
               {currentView === "settings" ? "설정" : "용어집"}
             </h1>
+          </div>
+        )}
+
+        {currentView === "history" && (
+          <div className="clip-brand">
+            <img src={appIcon} width="28" height="28" alt="" draggable={false} />
+            TransClip
           </div>
         )}
 
@@ -635,6 +723,16 @@ export function DrawerPanel({
               className="field field-search"
             />
           </div>
+        )}
+
+        {currentView === "history" && (
+          <>
+            <Segmented className="clip-filters" ariaLabel="기록 종류" options={filters} value={filter} onChange={changeFilter} />
+            <Select wrapperClassName="clip-filter-menu" aria-label="기록 종류" value={filter}
+              onChange={(event) => changeFilter(event.target.value as ClipFilter)}>
+              {filters.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </Select>
+          </>
         )}
 
         {/* Glossary controls are portaled into this slot by GlossaryList */}
@@ -691,18 +789,10 @@ export function DrawerPanel({
           </Button>
         )}
 
-        {/* Hotkey hints - only in history view */}
-        {currentView === "history" && (
-          <div className="drawer-hints hidden shrink-0 items-center gap-3 text-caption text-label-3 md:flex">
-            <ShortcutHint keys="⌘CC" label="번역" title="선택한 텍스트 번역 (⌘C 두 번)" />
-            <ShortcutHint keys="⌘EE" label="다듬기" title="선택한 텍스트 다듬기 (⌘E 두 번)" />
-            <ShortcutHint keys="⌘⌥V" label="히스토리" title="클립보드 히스토리 열기" />
-          </div>
-        )}
-
         <div className="ml-auto flex shrink-0 items-center gap-2.5">
           {currentView === "history" && (
             <>
+              <UpdateBadge />
               <ShortcutsPopover />
 
               {/* Item count */}
@@ -714,7 +804,7 @@ export function DrawerPanel({
 
               <div className="cluster">
                 <IconButton icon="book" label="용어집" onClick={handleOpenGlossary} />
-                <IconButton icon="gear" label="설정" onClick={handleOpenSettings} />
+                <IconButton icon="gear" label="설정" onClick={() => void handleOpenSettings()} />
               </div>
             </>
           )}
@@ -772,8 +862,9 @@ export function DrawerPanel({
                 className="history-strip scroll-fade-x flex min-h-0 flex-1 scroll-ps-4 overflow-x-auto overflow-y-hidden px-4 py-4"
                 style={{ gap: CARD_GAP }}
               >
-                {/* Create new post-it card - always shown first */}
-                <CreatePostItCard onClick={handleCreateNewItem} />
+                {filter !== "image" && <CreatePostItCard onClick={handleCreateNewItem} />}
+                {filter === "image" && !isLoading && !historyError && !searchQuery &&
+                  <ImageCapturePrompt empty={!items.length} />}
 
                 {isLoading && items.length === 0 ? (
                   <div
@@ -791,7 +882,7 @@ export function DrawerPanel({
                     <p className="mt-1 text-sub text-label-2">잠시 후 다시 시도해 주세요.</p>
                     <Button className="mt-3" variant="tinted" onClick={refreshHistory}>다시 불러오기</Button>
                   </div>
-                ) : items.length === 0 ? (
+                ) : items.length === 0 && filter === "image" && !searchQuery ? null : items.length === 0 ? (
                   <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
                     <Icon name="clipboard" size={30} strokeWidth={1.3} className="text-label-3" />
                     <p className="mt-2.5 text-body font-medium text-label-2">
@@ -802,9 +893,15 @@ export function DrawerPanel({
                         ? "다른 검색어를 입력해 보세요."
                         : "복사한 텍스트는 자동으로 이곳에 쌓입니다."}
                     </p>
+                    {searchQuery && <Button className="mt-2" size="sm" onClick={() => void fetchHistory()}>검색 지우기</Button>}
                   </div>
                 ) : (
-                  sortedItems.map((item, index) => (
+                  sortedItems.map((item, index) => item.kind === "image" ? (
+                    <ImageClipCard key={item.id} item={item} index={index} onCopy={handleCopy}
+                      onSave={handleSaveImage} savingId={savingId}
+                      onPaste={isStealthMode ? handlePaste : undefined} onDelete={handleDelete}
+                      onTogglePin={handleTogglePin} onPreview={setPreviewId} />
+                  ) : (
                     <PostItCard
                       key={item.id}
                       item={item}
@@ -829,7 +926,7 @@ export function DrawerPanel({
 
           {currentView === "settings" && (
             <div className="h-full">
-              <SettingsPanel access={access} />
+              <SettingsPanel key={openSettingsSignal} initialPage={initialPage} access={access} />
             </div>
           )}
 

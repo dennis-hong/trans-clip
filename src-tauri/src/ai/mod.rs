@@ -13,11 +13,6 @@ use genai::resolver::{AuthData, Endpoint};
 use genai::{Client, ModelIden, ServiceTarget};
 use serde::{Deserialize, Serialize};
 
-pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
-pub const OPENAI_PROVIDER_ID: &str = "openai";
-pub const GOOGLE_PROVIDER_ID: &str = "google";
-pub const CUSTOM_ENDPOINT_API_KEY_ACCOUNT: &str = "custom-endpoint";
-
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -26,6 +21,7 @@ pub const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis
 #[serde(rename_all = "camelCase")]
 pub enum ProviderKind {
     Anthropic,
+    #[serde(rename = "openai")]
     OpenAi,
     Google,
 }
@@ -46,6 +42,10 @@ impl ProviderKind {
             "google" => Some(Self::Google),
             _ => None,
         }
+    }
+
+    pub fn key_account(self) -> String {
+        format!("provider:{}", self.as_db_value())
     }
 
     pub fn default_base_url(self) -> &'static str {
@@ -77,30 +77,6 @@ impl ProviderKind {
             Self::Anthropic => AuthScheme::XApiKey,
             Self::OpenAi => AuthScheme::Bearer,
             Self::Google => AuthScheme::XGoogApiKey,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EndpointMode {
-    Public,
-    Custom,
-}
-
-impl EndpointMode {
-    pub fn as_db_value(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Custom => "custom",
-        }
-    }
-
-    pub fn from_db_value(value: &str) -> Option<Self> {
-        match value {
-            "public" => Some(Self::Public),
-            "custom" => Some(Self::Custom),
-            _ => None,
         }
     }
 }
@@ -151,16 +127,6 @@ impl AuthScheme {
             Self::ChatGptOAuth => "chatgpt_oauth",
         }
     }
-
-    pub fn from_db_value(value: &str) -> Option<Self> {
-        match value {
-            "bearer" => Some(Self::Bearer),
-            "x_api_key" => Some(Self::XApiKey),
-            "x_goog_api_key" => Some(Self::XGoogApiKey),
-            "chatgpt_oauth" => Some(Self::ChatGptOAuth),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -169,8 +135,7 @@ pub struct ProviderConfig {
     pub id: String,
     pub display_name: String,
     pub provider_kind: ProviderKind,
-    pub endpoint_mode: EndpointMode,
-    pub base_url: String,
+    pub(crate) base_url: String,
     pub auth_scheme: AuthScheme,
     pub enabled: bool,
 }
@@ -252,16 +217,21 @@ impl TryFrom<crate::database::AiProviderConfigRow> for ProviderConfig {
     type Error = String;
 
     fn try_from(row: crate::database::AiProviderConfigRow) -> Result<Self, Self::Error> {
+        // Credentials must never follow an address stored by an older version.
+        let kind = ProviderKind::from_db_value(&row.id)
+            .filter(|kind| kind.as_db_value() == row.provider_kind)
+            .ok_or("지원하지 않는 AI 서비스입니다.")?;
+        let auth_scheme = if kind == ProviderKind::OpenAi && row.auth_scheme == "chatgpt_oauth" {
+            AuthScheme::ChatGptOAuth
+        } else {
+            kind.default_auth_scheme()
+        };
         Ok(Self {
             id: row.id,
             display_name: row.display_name,
-            provider_kind: ProviderKind::from_db_value(&row.provider_kind)
-                .ok_or_else(|| "Invalid provider kind".to_string())?,
-            endpoint_mode: EndpointMode::from_db_value(&row.endpoint_mode)
-                .ok_or_else(|| "Invalid endpoint mode".to_string())?,
-            base_url: row.base_url,
-            auth_scheme: AuthScheme::from_db_value(&row.auth_scheme)
-                .ok_or_else(|| "Invalid auth scheme".to_string())?,
+            provider_kind: kind,
+            base_url: kind.default_base_url().to_string(),
+            auth_scheme,
             enabled: row.enabled != 0,
         })
     }
@@ -314,7 +284,7 @@ impl AiRuntime {
         }
 
         let options = chat_options(&resolved);
-        let target = service_target(&resolved)?;
+        let target = service_target(&resolved);
         let chat_req = chat_request(&resolved.request);
         let response = self
             .client
@@ -373,7 +343,7 @@ impl AiRuntime {
         let options = chat_options(&resolved)
             .with_capture_content(true)
             .with_capture_usage(true);
-        let target = service_target(&resolved)?;
+        let target = service_target(&resolved);
         let chat_req = chat_request(&resolved.request);
         let response = self
             .client
@@ -494,8 +464,7 @@ fn chat_options(resolved: &AiResolvedRequest) -> ChatOptions {
 
 /// Short text tasks (translate/polish) do not benefit from deep reasoning, and the
 /// default reasoning depth delays the first streamed token. Only known reasoning
-/// model families are tuned so that non-reasoning models (which reject the
-/// parameter) keep working through custom endpoints.
+/// model families accept this parameter.
 fn low_latency_reasoning_effort(
     provider_kind: ProviderKind,
     model_id: &str,
@@ -531,104 +500,15 @@ fn genai_stop_reason_error(reason: &StopReason) -> Option<AiError> {
     }
 }
 
-fn service_target(resolved: &AiResolvedRequest) -> Result<ServiceTarget, AiError> {
-    let base_url = genai_base_url(
-        resolved.provider_config.provider_kind,
-        &resolved.provider_config.base_url,
-    )?;
-    Ok(ServiceTarget {
-        endpoint: Endpoint::from_owned(base_url),
+fn service_target(resolved: &AiResolvedRequest) -> ServiceTarget {
+    ServiceTarget {
+        endpoint: Endpoint::from_owned(format!("{}/", resolved.provider_config.base_url)),
         auth: AuthData::from_single(resolved.api_key.clone()),
         model: ModelIden::new(
             resolved.provider_config.provider_kind.adapter_kind(),
             resolved.model_profile.model_id.clone(),
         ),
-    })
-}
-
-pub fn api_key_account_for_provider(provider_config: &ProviderConfig) -> String {
-    if provider_config.endpoint_mode == EndpointMode::Custom {
-        CUSTOM_ENDPOINT_API_KEY_ACCOUNT.to_string()
-    } else {
-        format!("provider:{}", provider_config.id)
     }
-}
-
-pub fn normalize_provider_base_url(
-    provider_kind: ProviderKind,
-    base_url: &str,
-) -> Result<String, String> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let base = if trimmed.is_empty() {
-        provider_kind.default_base_url().to_string()
-    } else {
-        let mut url =
-            reqwest::Url::parse(trimmed).map_err(|_| "Endpoint URL must be valid".to_string())?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            return Err("Endpoint URL must start with http:// or https://".to_string());
-        }
-        url.set_query(None);
-        url.set_fragment(None);
-        url.as_str().trim_end_matches('/').to_string()
-    };
-
-    match provider_kind {
-        ProviderKind::Anthropic => normalize_versioned_base(
-            &base,
-            provider_kind.default_base_url(),
-            &["/v1/messages"],
-            "/v1",
-        ),
-        ProviderKind::OpenAi => normalize_versioned_base(
-            &base,
-            provider_kind.default_base_url(),
-            &["/v1/responses", "/v1/chat/completions"],
-            "/v1",
-        ),
-        ProviderKind::Google => normalize_google_base(&base),
-    }
-}
-
-pub fn genai_base_url(provider_kind: ProviderKind, base_url: &str) -> Result<String, AiError> {
-    let normalized = normalize_provider_base_url(provider_kind, base_url)
-        .map_err(|err| AiError::new(AiErrorCode::InvalidEndpoint, err))?;
-    Ok(format!("{}/", normalized.trim_end_matches('/')))
-}
-
-fn normalize_versioned_base(
-    base: &str,
-    default_base: &str,
-    full_endpoint_suffixes: &[&str],
-    version_suffix: &str,
-) -> Result<String, String> {
-    for suffix in full_endpoint_suffixes {
-        if base.ends_with(suffix) {
-            return Ok(base.trim_end_matches(suffix).to_string() + version_suffix);
-        }
-    }
-
-    if base.ends_with(version_suffix) {
-        return Ok(base.to_string());
-    }
-
-    if base == default_base.trim_end_matches(version_suffix) {
-        return Ok(default_base.to_string());
-    }
-
-    Ok(format!("{base}{version_suffix}"))
-}
-
-fn normalize_google_base(base: &str) -> Result<String, String> {
-    if let Some((prefix, _)) = base.split_once("/v1beta/models/") {
-        return Ok(format!("{prefix}/v1beta"));
-    }
-    if base.ends_with("/v1beta") {
-        return Ok(base.to_string());
-    }
-    if base == DEFAULT_GOOGLE_BASE_URL.trim_end_matches("/v1beta") {
-        return Ok(DEFAULT_GOOGLE_BASE_URL.to_string());
-    }
-    Ok(format!("{base}/v1beta"))
 }
 
 fn map_genai_error(err: genai::Error) -> AiError {
@@ -654,7 +534,7 @@ fn map_genai_error(err: genai::Error) -> AiError {
 #[cfg(test)]
 mod tests {
     use super::test_support::{one_shot_server, resolved_request};
-    use super::{normalize_provider_base_url, AiRuntime, ProviderKind};
+    use super::{AiRuntime, ProviderKind};
 
     /// Sends a request to a fake endpoint that always fails and returns what it received.
     async fn captured_request(provider_kind: ProviderKind, model_id: &str) -> String {
@@ -706,40 +586,5 @@ mod tests {
         assert!(received.starts_with("POST /v1/messages "), "{received}");
         assert!(!received.contains("between_tools"), "{received}");
         assert!(!received.contains("\"thinking\""), "{received}");
-    }
-
-    #[test]
-    fn normalizes_provider_base_urls() {
-        assert_eq!(
-            normalize_provider_base_url(ProviderKind::Anthropic, "https://api.anthropic.com")
-                .expect("anthropic root"),
-            "https://api.anthropic.com/v1"
-        );
-        assert_eq!(
-            normalize_provider_base_url(ProviderKind::Anthropic, "https://gw.example/v1/messages")
-                .expect("anthropic full endpoint"),
-            "https://gw.example/v1"
-        );
-        assert_eq!(
-            normalize_provider_base_url(ProviderKind::OpenAi, "https://api.openai.com")
-                .expect("openai root"),
-            "https://api.openai.com/v1"
-        );
-        assert_eq!(
-            normalize_provider_base_url(
-                ProviderKind::Google,
-                "https://generativelanguage.googleapis.com"
-            )
-            .expect("google root"),
-            "https://generativelanguage.googleapis.com/v1beta"
-        );
-        assert_eq!(
-            normalize_provider_base_url(
-                ProviderKind::Google,
-                "https://gw.example/v1beta/models/gemini-2.5-flash:generateContent"
-            )
-            .expect("google full endpoint"),
-            "https://gw.example/v1beta"
-        );
     }
 }

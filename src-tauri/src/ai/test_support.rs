@@ -1,8 +1,7 @@
 //! Shared helpers for tests that talk to a local fake provider endpoint.
 
 use super::{
-    AiResolvedRequest, AiTextRequest, AuthScheme, EndpointMode, ModelProfile, ProviderConfig,
-    ProviderKind,
+    AiResolvedRequest, AiTextRequest, AuthScheme, ModelProfile, ProviderConfig, ProviderKind,
 };
 
 pub(crate) fn resolved_request(
@@ -15,8 +14,14 @@ pub(crate) fn resolved_request(
             id: provider_kind.as_db_value().to_string(),
             display_name: provider_kind.as_db_value().to_string(),
             provider_kind,
-            endpoint_mode: EndpointMode::Custom,
-            base_url: base_url.to_string(),
+            base_url: format!(
+                "{base_url}/{}",
+                if provider_kind == ProviderKind::Google {
+                    "v1beta"
+                } else {
+                    "v1"
+                }
+            ),
             auth_scheme: AuthScheme::XApiKey,
             enabled: true,
         },

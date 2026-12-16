@@ -11,8 +11,8 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use super::{
-    normalize_provider_base_url, stop_reason_error, AiError, AiErrorCode, AiResolvedRequest,
-    AiStreamEvent, AiTextResponse, ProviderKind,
+    stop_reason_error, AiError, AiErrorCode, AiResolvedRequest, AiStreamEvent, AiTextResponse,
+    ProviderKind,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -52,12 +52,6 @@ pub fn latency_tuning(provider_kind: ProviderKind, model_id: &str) -> Option<Lat
     } else {
         None
     }
-}
-
-fn messages_url(base_url: &str) -> Result<String, AiError> {
-    let normalized = normalize_provider_base_url(ProviderKind::Anthropic, base_url)
-        .map_err(|err| AiError::new(AiErrorCode::InvalidEndpoint, err))?;
-    Ok(format!("{}/messages", normalized.trim_end_matches('/')))
 }
 
 pub fn request_body(resolved: &AiResolvedRequest, tuning: LatencyTuning, stream: bool) -> Value {
@@ -100,7 +94,7 @@ async fn send(
     resolved: &AiResolvedRequest,
     body: &Value,
 ) -> Result<reqwest::Response, AiError> {
-    let url = messages_url(&resolved.provider_config.base_url)?;
+    let url = format!("{}/messages", resolved.provider_config.base_url);
     let response = client
         .post(url)
         .header("x-api-key", &resolved.api_key)
@@ -316,20 +310,6 @@ mod tests {
         let body = request_body(&opus, tuning, false);
         assert!(body.get("thinking").is_none());
         assert_eq!(body["output_config"], json!({ "effort": "low" }));
-    }
-
-    #[test]
-    fn builds_messages_url_from_any_endpoint_form() {
-        for base in [
-            "https://gw.example",
-            "https://gw.example/v1",
-            "https://gw.example/v1/messages",
-        ] {
-            assert_eq!(
-                messages_url(base).unwrap(),
-                "https://gw.example/v1/messages"
-            );
-        }
     }
 
     #[test]

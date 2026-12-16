@@ -9,6 +9,11 @@ extern "C" {
 }
 
 #[tauri::command]
+pub fn was_upgraded(state: State<'_, crate::AppState>) -> bool {
+    state.upgraded
+}
+
+#[tauri::command]
 pub async fn check_accessibility_permission() -> Result<PermissionStatus, String> {
     let granted = crate::hotkey::check_accessibility_permission();
     #[cfg(target_os = "macos")]
@@ -32,7 +37,7 @@ pub fn show_startup_window(window: tauri::WebviewWindow, onboarding: bool) -> Re
     }
     if onboarding {
         window
-            .set_size(tauri::LogicalSize::new(500., 368.))
+            .set_size(tauri::LogicalSize::new(560., 448.))
             .map_err(|e| e.to_string())?;
         window.center().map_err(|e| e.to_string())?;
         window.show().map_err(|e| e.to_string())?;

@@ -39,7 +39,9 @@ export function HistoryPanel() {
 
   const handleCopy = useCallback(async (item: ClipboardItem) => {
     try {
-      await invoke("set_clipboard", { text: item.content });
+      if (item.kind === "image") await invoke("copy_clip_image", { id: item.id, paste: false });
+      else if (item.protected) await invoke("copy_protected_clip", { id: item.id, paste: false });
+      else await invoke("set_clipboard", { text: item.content });
       setToast({ message: "Copied to clipboard!", type: "success" });
     } catch (err) {
       console.error("Failed to copy:", err);
@@ -90,7 +92,7 @@ export function HistoryPanel() {
         showCloseButton={false}
       >
         <p className="mb-4 text-body text-label-2">
-          This will permanently delete all {items.length} clipboard items. This action cannot be undone.
+          This will permanently delete all clipboard items including pinned text and images. This action cannot be undone.
         </p>
         <div className="flex justify-end gap-2">
           <Button onClick={() => setShowClearConfirm(false)}>Cancel</Button>

@@ -125,8 +125,18 @@ pub struct ClipboardHistoryResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipboardItemResponse {
+    pub protected: bool,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<i64>,
     pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub content: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub content_preview: String,
     pub copied_at: String,
     pub source_app: Option<String>,
@@ -144,10 +154,26 @@ pub struct ClipboardMetadata {
 
 impl From<ClipboardItemRow> for ClipboardItemResponse {
     fn from(row: ClipboardItemRow) -> Self {
+        // Also mask any older rows that could not yet migrate (locked Keychain).
+        let legacy = row.kind == "text" && crate::protected_clips::label(&row.content).is_some();
+        let protected = row.kind == "secret" || legacy;
         Self {
+            protected,
+            kind: if protected { "text".into() } else { row.kind },
+            width: row.width,
+            height: row.height,
+            image_size: row.image_size,
             id: row.id,
-            content: row.content,
-            content_preview: row.content_preview,
+            content: if protected {
+                "••••••••".into()
+            } else {
+                row.content
+            },
+            content_preview: if protected && legacy {
+                "암호화 대기 중인 API 키".into()
+            } else {
+                row.content_preview
+            },
             copied_at: row.copied_at,
             source_app: row.source_app,
             is_pinned: row.is_pinned != 0,
@@ -247,8 +273,8 @@ pub struct ExportGlossaryResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserSettingsResponse {
+    pub needs_ai_reconnect: bool,
     pub max_history_count: i32,
-    pub preferred_model: String,
     pub preferred_model_profile_id: Option<String>,
     pub auto_detect_language: bool,
     pub double_press_interval: i32,
@@ -257,7 +283,6 @@ pub struct UserSettingsResponse {
     pub popup_position: String,
     pub launch_at_login: bool,
     pub paste_delay_ms: i32,
-    pub anthropic_base_url: String,
     pub ai_provider_configs: Vec<AiProviderConfigResponse>,
     pub ai_model_profiles: Vec<AiModelProfileResponse>,
 }
@@ -269,8 +294,8 @@ impl UserSettingsResponse {
         models: Vec<AiModelProfileRow>,
     ) -> Self {
         Self {
+            needs_ai_reconnect: row.needs_ai_reconnect != 0,
             max_history_count: row.max_history_count,
-            preferred_model: row.preferred_model,
             preferred_model_profile_id: row.preferred_model_profile_id,
             auto_detect_language: row.auto_detect_language != 0,
             double_press_interval: row.double_press_interval,
@@ -279,7 +304,6 @@ impl UserSettingsResponse {
             popup_position: row.popup_position,
             launch_at_login: row.launch_at_login != 0,
             paste_delay_ms: row.paste_delay_ms,
-            anthropic_base_url: row.anthropic_base_url,
             ai_provider_configs: providers
                 .into_iter()
                 .map(AiProviderConfigResponse::from)
@@ -298,8 +322,6 @@ pub struct AiProviderConfigResponse {
     pub id: String,
     pub display_name: String,
     pub provider_kind: String,
-    pub endpoint_mode: String,
-    pub base_url: String,
     pub auth_scheme: String,
     pub enabled: bool,
 }
@@ -310,8 +332,6 @@ impl From<AiProviderConfigRow> for AiProviderConfigResponse {
             id: row.id,
             display_name: row.display_name,
             provider_kind: row.provider_kind,
-            endpoint_mode: row.endpoint_mode,
-            base_url: row.base_url,
             auth_scheme: row.auth_scheme,
             enabled: row.enabled != 0,
         }
@@ -350,7 +370,6 @@ impl From<AiModelProfileRow> for AiModelProfileResponse {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSettingsRequest {
     pub max_history_count: Option<i32>,
-    pub preferred_model: Option<String>,
     pub auto_detect_language: Option<bool>,
     pub double_press_interval: Option<i32>,
     pub translation_cache_days: Option<i32>,
@@ -358,59 +377,39 @@ pub struct UpdateSettingsRequest {
     pub popup_position: Option<String>,
     pub launch_at_login: Option<bool>,
     pub paste_delay_ms: Option<i32>,
-    pub anthropic_base_url: Option<String>,
-    pub preferred_model_profile_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UpdateAiProviderConfigRequest {
-    pub id: String,
-    pub endpoint_mode: String,
-    pub base_url: String,
-    pub enabled: bool,
-    /// `chatgpt_oauth` switches OpenAI to "Sign in with ChatGPT"; omitted keeps the current scheme.
-    pub auth_scheme: Option<String>,
+pub enum AiMethod {
+    #[serde(rename = "chatgpt")]
+    ChatGpt,
+    ApiKey,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddAiModelProfileRequest {
-    pub provider_config_id: String,
-    pub display_name: String,
-    pub model_id: String,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetAiConnectionRequest {
+    pub method: AiMethod,
+    pub model_profile_id: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateAiModelProfileRequest {
-    pub id: String,
-    pub provider_config_id: String,
-    pub display_name: String,
-    pub model_id: String,
-    pub supports_streaming: bool,
-    pub max_output_tokens: i32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct AiApiKeyRequest {
-    pub account: String,
+    pub provider: crate::ai::ProviderKind,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiKeyStatus {
     pub exists: bool,
-    pub is_valid: Option<bool>,
-    pub last_validated: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetApiKeyResponse {
     pub success: bool,
-    pub is_valid: bool,
     pub error: Option<ErrorDetail>,
 }
 

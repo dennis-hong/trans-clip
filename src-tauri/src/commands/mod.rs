@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod glossary;
+pub mod image_export;
 pub mod polish;
 pub mod settings;
 pub mod system;

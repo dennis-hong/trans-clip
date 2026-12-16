@@ -16,6 +16,30 @@ static LAST_MONITOR_INDEX: AtomicUsize = AtomicUsize::new(0);
 static LAST_MONITOR_STATE: LazyLock<Mutex<Option<LastMonitorState>>> =
     LazyLock::new(|| Mutex::new(None));
 const POSTIT_EDITOR_LABEL: &str = "postit-editor";
+
+// Opening the editor and starting an installation must be mutually exclusive.
+static UPDATE_LOCK: tokio::sync::Mutex<bool> = tokio::sync::Mutex::const_new(false);
+
+#[tauri::command]
+pub async fn reserve_update(window: tauri::WebviewWindow, reserve: bool) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("메인 창에서만 업데이트할 수 있습니다.".into());
+    }
+    let mut busy = UPDATE_LOCK.lock().await;
+    if reserve {
+        if *busy {
+            return Err("이미 업데이트 중입니다.".into());
+        }
+        if let Some(editor) = window.get_webview_window(POSTIT_EDITOR_LABEL) {
+            if editor.is_visible().map_err(|e| e.to_string())? {
+                let _ = editor.set_focus();
+                return Ok(false);
+            }
+        }
+    }
+    *busy = reserve;
+    Ok(true)
+}
 /// Logical size of the memo editor window.
 const POSTIT_EDITOR_WIDTH: i32 = 500;
 const POSTIT_EDITOR_HEIGHT: i32 = 400;
@@ -964,8 +988,10 @@ pub async fn set_drawer_mode(
     let popup_max_height = popup_max_height.max(popup_min_height);
     let new_logical_height = match mode.as_str() {
         "collapsed" => 48, // Just header
-        "expanded" => 280, // History view (header ~48px + padding ~24px + card 192px)
-        "full" => 450,     // Settings/Glossary view
+        "expanded" => preferred_height
+            .unwrap_or(280)
+            .clamp(200, (bounds.height as i32).max(200)), // History view (header ~48px + padding ~24px + card 192px)
+        "full" => 450, // Settings/Glossary view
         "popup" => preferred_height
             .unwrap_or(popup_min_height)
             .clamp(popup_min_height, popup_max_height),
@@ -1247,6 +1273,10 @@ pub async fn open_postit_editor(
     use tauri::WebviewUrl;
     use tauri::WebviewWindowBuilder;
 
+    let update_guard = UPDATE_LOCK.lock().await;
+    if *update_guard {
+        return Err("업데이트 중에는 메모를 열 수 없습니다.".into());
+    }
     let normalized_mode = if mode == "edit" { "edit" } else { "create" };
     let payload = PostItEditorOpenPayload {
         mode: normalized_mode.to_string(),

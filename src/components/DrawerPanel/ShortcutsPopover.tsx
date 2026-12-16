@@ -16,10 +16,12 @@ const GLOBAL_SHORTCUTS: Shortcut[] = [
 
 const HISTORY_SHORTCUTS: Shortcut[] = [
   { keys: "1–9", label: "N번째 항목 복사" },
-  { keys: "⇧ 1–9", label: "N번째 항목 번역" },
-  { keys: "⌃ 1–9", label: "N번째 항목 다듬기" },
+  { keys: "⇧ 1–9", label: "N번째 텍스트 번역" },
+  { keys: "⌃ 1–9", label: "N번째 텍스트 다듬기" },
   { keys: "⌘N", label: "새 메모" },
-  { keys: "← →", label: "좌우로 스크롤" },
+  { keys: "← →", label: "클립 이동" },
+  { keys: "Space", label: "이미지 미리보기" },
+  { keys: "⌘S", label: "선택한 이미지 파일로 저장" },
   { keys: "⌥ 1–5", label: "다른 모니터로 이동" },
 ];
 

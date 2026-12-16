@@ -93,12 +93,14 @@ async fn resolve_ai_request(
             .await
             .map_err(map_ai_error)?
     } else {
-        keychain::resolve_ai_api_key(&provider_config, &settings.api_key).ok_or_else(|| {
-            translate_error(
-                "INVALID_API_KEY",
-                "API key is not configured for the selected provider.",
-            )
-        })?
+        keychain::provider_key(provider_config.provider_kind, settings)
+            .map_err(|err| translate_error("INVALID_API_KEY", err))?
+            .ok_or_else(|| {
+                translate_error(
+                    "INVALID_API_KEY",
+                    "설정에서 AI 연결을 선택하고 이 서비스의 API 키를 등록해 주세요.",
+                )
+            })?
     };
 
     let max_output_tokens = model_profile.max_output_tokens;
@@ -157,6 +159,7 @@ pub async fn translate(
 
     let db = &state.db;
     let settings = db.get_settings().await.map_err(|e| e.to_string())?;
+    settings.allow_ai_request(&text)?;
 
     // Detect or use provided language
     let src_lang = source_language.unwrap_or_else(|| detect_language(&text));
@@ -250,11 +253,6 @@ pub async fn translate(
         .provider_kind
         .as_db_value()
         .to_string();
-    let endpoint_mode = resolved
-        .provider_config
-        .endpoint_mode
-        .as_db_value()
-        .to_string();
     let provider_config_id = resolved.provider_config.id.clone();
     let model_profile_id = resolved.model_profile.id.clone();
     let model_id = resolved.model_profile.model_id.clone();
@@ -300,7 +298,7 @@ pub async fn translate(
         model_profile_id: Some(model_profile_id),
         provider_kind: Some(provider_kind),
         provider_config_id: Some(provider_config_id),
-        endpoint_mode: Some(endpoint_mode),
+        endpoint_mode: Some("public".to_string()),
     };
 
     if let Err(err) = db.insert_translation(&translation).await {
@@ -358,6 +356,7 @@ pub async fn translate_stream(
 
     let db = &state.db;
     let settings = db.get_settings().await.map_err(|e| e.to_string())?;
+    settings.allow_ai_request(&text)?;
 
     // Detect or use provided language
     let src_lang = source_language.unwrap_or_else(|| detect_language(&text));
@@ -475,11 +474,6 @@ pub async fn translate_stream(
         .provider_kind
         .as_db_value()
         .to_string();
-    let endpoint_mode = resolved
-        .provider_config
-        .endpoint_mode
-        .as_db_value()
-        .to_string();
     let provider_config_id = resolved.provider_config.id.clone();
     let model_profile_id = resolved.model_profile.id.clone();
     let model_id = resolved.model_profile.model_id.clone();
@@ -542,7 +536,7 @@ pub async fn translate_stream(
         model_profile_id: Some(model_profile_id),
         provider_kind: Some(provider_kind),
         provider_config_id: Some(provider_config_id),
-        endpoint_mode: Some(endpoint_mode),
+        endpoint_mode: Some("public".to_string()),
     };
 
     if let Err(err) = db.insert_translation(&translation).await {

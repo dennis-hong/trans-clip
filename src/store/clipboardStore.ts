@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ClipboardItem,
+  ClipFilter,
   ClipboardHistoryResponse,
   DeleteResponse,
   PinResponse,
@@ -18,10 +19,12 @@ interface ClipboardStore {
   isLoading: boolean;
   error: string | null;
   historyQuery: string;
+  filter: ClipFilter;
   historyError: "refresh" | "more" | null;
 
   // Actions
   fetchHistory: (options?: {
+    filter?: ClipFilter;
     limit?: number;
     offset?: number;
     searchQuery?: string;
@@ -44,6 +47,7 @@ export const useClipboardStore = create<ClipboardStore>((set, get) => ({
   isLoading: false,
   error: null,
   historyQuery: "",
+  filter: "all",
   historyError: null,
 
   // Refresh all loaded pages so clipboard events do not collapse an expanded list.
@@ -62,10 +66,12 @@ export const useClipboardStore = create<ClipboardStore>((set, get) => ({
   fetchHistory: async (options = {}) => {
     const requestId = ++latestFetchRequestId;
     const historyQuery = options.searchQuery ?? "";
+    const filter = options.filter ?? get().filter;
     // A refresh can reuse its cards, but another query must not inherit their shortcuts.
     set((state) => ({
-      ...(state.historyQuery === historyQuery ? {} : { items: [], total: 0, hasMore: false }),
+      ...(state.historyQuery === historyQuery && state.filter === filter ? {} : { items: [], total: 0, hasMore: false }),
       historyQuery,
+      filter,
       isLoading: true,
       historyError: null,
       error: null,
@@ -77,6 +83,7 @@ export const useClipboardStore = create<ClipboardStore>((set, get) => ({
           limit: options.limit ?? HISTORY_PAGE_SIZE,
           offset: options.offset ?? 0,
           searchQuery: options.searchQuery,
+          ...(filter === "all" ? {} : { kind: filter }),
         }
       );
 
@@ -185,7 +192,7 @@ export const useClipboardStore = create<ClipboardStore>((set, get) => ({
     set((state) => {
       // Check if item with same content already exists
       const existingIndex = state.items.findIndex(
-        (i) => i.content === item.content
+        (i) => i.id === item.id || (item.kind === "text" && i.kind === "text" && !i.protected && !item.protected && i.content === item.content)
       );
 
       if (existingIndex !== -1) {

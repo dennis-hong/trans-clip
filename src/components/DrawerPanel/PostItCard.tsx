@@ -1,19 +1,19 @@
 import { memo } from "react";
 import { Button, Icon, IconButton, Kbd } from "@/components/common";
-import type { ClipboardItem } from "@/types";
+import type { TextClip } from "@/types";
 
 interface PostItCardProps {
-  item: ClipboardItem;
+  item: TextClip;
   index?: number;
   /** Optional note color class (note-yellow, note-blue, …); defaults to a stable color per item. */
   color?: string;
-  onCopy: (item: ClipboardItem) => void;
-  onPaste?: (item: ClipboardItem) => void;
+  onCopy: (item: TextClip) => void;
+  onPaste?: (item: TextClip) => void;
   onDelete: (id: string) => void;
   onTogglePin: (id: string) => void;
-  onTranslate?: (item: ClipboardItem) => void;
-  onPolish?: (item: ClipboardItem) => void;
-  onEdit?: (item: ClipboardItem) => void;
+  onTranslate?: (item: TextClip) => void;
+  onPolish?: (item: TextClip) => void;
+  onEdit?: (item: TextClip) => void;
   showPasteButton?: boolean;
 }
 
@@ -38,29 +38,32 @@ function getColorFromId(id: string): string {
   return COLORS[colorIndex] || "note-yellow";
 }
 
-function formatTime(dateStr: string) {
+export function formatTime(dateStr: string) {
   const date = new Date(dateStr);
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
   const diffMins = Math.floor(diffMs / 60000);
 
   if (diffMins < 1) return "방금";
-  if (diffMins < 60) return `${diffMins}분`;
+  if (diffMins < 60) return `${diffMins}분 전`;
   const diffHours = Math.floor(diffMins / 60);
-  if (diffHours < 24) return `${diffHours}시간`;
+  if (diffHours < 24) return `${diffHours}시간 전`;
   const diffDays = Math.floor(diffHours / 24);
-  return `${diffDays}일`;
+  return diffDays === 1 ? "어제" : `${diffDays}일 전`;
 }
 
 // Extract title from content (first line or first 30 chars)
 function getTitle(content: string): string {
-  const firstLine = (content.split("\n")[0] ?? "").trim();
+  const firstLine = (content.trim().split("\n", 1)[0] ?? "").trim();
   if (firstLine.length <= 30) return firstLine;
   return firstLine.substring(0, 27) + "...";
 }
 
 export const PostItCard = memo(function PostItCard({ item, index, color, onCopy, onPaste, onDelete, onTogglePin, onTranslate, onPolish, onEdit, showPasteButton }: PostItCardProps) {
   const cardColor = color || getColorFromId(item.id);
+  const title = item.protected ? "🔒 " + item.contentPreview : getTitle(item.content);
+  const trimmed = item.content.trim();
+  const body = item.protected ? "••••••••••••••••\n암호화된 기록" : trimmed.slice(trimmed.startsWith(title) ? title.length : 27).trimStart();
 
   return (
     <div
@@ -71,31 +74,20 @@ export const PostItCard = memo(function PostItCard({ item, index, color, onCopy,
       <button
         type="button"
         data-history-card
-        aria-label={`메모 ${getTitle(item.content)} 복사`}
+        aria-label={`메모 ${title} 복사`}
         className="absolute inset-0 rounded-[inherit]"
         onClick={(event) => {
           if (event.detail <= 1) onCopy(item);
         }}
       />
 
-      {/* Title row: quick-select key, first line, pin state */}
-      <div className="flex items-start gap-2">
-        {index !== undefined && index < 9 && (
-          <Kbd className="mt-px" aria-hidden="true">
-            {index + 1}
-          </Kbd>
-        )}
-        <h3 className="min-w-0 flex-1 truncate text-headline text-label">
-          {getTitle(item.content)}
-        </h3>
-        {item.isPinned && (
-          <Icon name="pin-fill" size={13} className="mt-0.5 shrink-0 text-accent" />
-        )}
+      <div className="clip-text-heading flex items-center justify-between gap-2">
+        {index !== undefined && index < 9 ? <Kbd aria-hidden="true">{index + 1}</Kbd> : <span />}
+        {item.isPinned && <Icon name="pin-fill" size={17} className="shrink-0 text-accent" />}
       </div>
-
-      {/* Content preview */}
-      <p className="mt-2 line-clamp-5 flex-1 overflow-hidden break-keep text-sub leading-[18px] text-label-2 [overflow-wrap:anywhere]">
-        {item.contentPreview}
+      <h3 className="clip-title truncate text-headline text-label">{title}</h3>
+      <p className="clip-text-body flex-1 overflow-hidden whitespace-pre-line break-keep text-body text-label-2 [overflow-wrap:anywhere]">
+        {body.slice(0, 180)}
       </p>
 
       {/* Footer: meta at rest, actions on hover / keyboard focus */}
@@ -109,7 +101,7 @@ export const PostItCard = memo(function PostItCard({ item, index, color, onCopy,
         </div>
 
         <div className="absolute -inset-x-1 inset-y-0 flex items-center justify-between opacity-0 transition-opacity duration-150 group-focus-within:opacity-100 group-hover:opacity-100">
-          {onTranslate && (
+          {!item.protected && onTranslate && (
             <IconButton
               icon="translate"
               label="번역"
@@ -118,7 +110,7 @@ export const PostItCard = memo(function PostItCard({ item, index, color, onCopy,
               onClick={() => onTranslate(item)}
             />
           )}
-          {onPolish && (
+          {!item.protected && onPolish && (
             <IconButton
               icon="sparkles"
               label="다듬기"
@@ -127,7 +119,7 @@ export const PostItCard = memo(function PostItCard({ item, index, color, onCopy,
               onClick={() => onPolish(item)}
             />
           )}
-          {onEdit && (
+          {!item.protected && onEdit && (
             <Button
               size="sm"
               icon="square-pencil"

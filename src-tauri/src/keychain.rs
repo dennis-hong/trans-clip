@@ -9,9 +9,6 @@ pub fn store_api_key(api_key: &str) -> Result<(), String> {
     {
         use security_framework::passwords::set_generic_password;
 
-        // delete first to avoid "duplicate item" errors on update
-        let _ = delete_api_key_from_keychain();
-
         set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, api_key.as_bytes())
             .map_err(|e| format!("Failed to store API key in Keychain: {}", e))
     }
@@ -80,9 +77,8 @@ pub fn delete_api_key_from_keychain() -> Result<(), String> {
 pub fn store_ai_api_key(account: &str, api_key: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        use security_framework::passwords::{delete_generic_password, set_generic_password};
+        use security_framework::passwords::set_generic_password;
 
-        let _ = delete_generic_password(AI_PROVIDER_KEYCHAIN_SERVICE, account);
         set_generic_password(AI_PROVIDER_KEYCHAIN_SERVICE, account, api_key.as_bytes())
             .map_err(|e| format!("Failed to store provider API key in Keychain: {}", e))
     }
@@ -155,18 +151,7 @@ pub fn delete_ai_api_key(account: &str) -> Result<(), String> {
 
 /// Migrate API key from SQLite to Keychain (for backward compatibility)
 /// Returns true if migration occurred
-pub async fn migrate_api_key_from_db(db: &crate::database::Database) -> bool {
-    // Important: check legacy SQLite value first.
-    // If no legacy key exists, skip touching Keychain to avoid unnecessary auth prompts on startup.
-    let legacy_key = match db.get_api_key().await {
-        Ok(Some(key)) if !key.is_empty() => key,
-        Ok(_) => return false,
-        Err(e) => {
-            log::warn!("Failed to read API key from SQLite during migration: {}", e);
-            return false;
-        }
-    };
-
+pub async fn migrate_api_key_from_db(db: &crate::database::Database, legacy_key: &str) -> bool {
     // Check if key exists in Keychain already
     match get_api_key_from_keychain() {
         Ok(Some(_)) => return false, // Already in Keychain, no migration needed
@@ -178,7 +163,7 @@ pub async fn migrate_api_key_from_db(db: &crate::database::Database) -> bool {
     }
 
     // Migrate to Keychain
-    match store_api_key(&legacy_key) {
+    match store_api_key(legacy_key) {
         Ok(()) => {
             // Clear from SQLite after successful migration
             if let Err(e) = db.delete_api_key().await {
@@ -194,70 +179,27 @@ pub async fn migrate_api_key_from_db(db: &crate::database::Database) -> bool {
     }
 }
 
-/// Resolve API key: try Keychain first, then fall back to settings (SQLite)
-pub fn resolve_api_key(settings_api_key: &Option<String>) -> Option<String> {
-    // Try Keychain first
-    match get_api_key_from_keychain() {
-        Ok(Some(key)) => return Some(key),
-        Ok(None) => {}
-        Err(e) => {
-            log::warn!("Keychain read failed, falling back to settings: {}", e);
-        }
-    }
-
-    // Fallback to settings (SQLite)
-    settings_api_key.as_ref().filter(|k| !k.is_empty()).cloned()
+// Only the old direct Claude setup can use the original single-key account.
+pub fn legacy_claude_allowed(settings: &crate::database::UserSettingsRow) -> bool {
+    matches!(
+        settings.anthropic_base_url.trim_end_matches('/'),
+        "https://api.anthropic.com"
+            | "https://api.anthropic.com/v1"
+            | "https://api.anthropic.com/v1/messages"
+    )
 }
 
-pub fn resolve_ai_api_key(
-    provider_config: &crate::ai::ProviderConfig,
-    settings_api_key: &Option<String>,
-) -> Option<String> {
-    let account = crate::ai::api_key_account_for_provider(provider_config);
-    match get_ai_api_key(&account) {
-        Ok(Some(key)) => return Some(key),
-        Ok(None) => {}
-        Err(e) => {
-            log::warn!("Provider Keychain read failed for {}: {}", account, e);
-        }
-    }
-
-    if provider_config.provider_kind == crate::ai::ProviderKind::Anthropic
-        && provider_config.endpoint_mode == crate::ai::EndpointMode::Public
+pub fn provider_key(
+    kind: crate::ai::ProviderKind,
+    settings: &crate::database::UserSettingsRow,
+) -> Result<Option<String>, String> {
+    let key = get_ai_api_key(&kind.key_account())?;
+    if key.is_none()
+        && kind == crate::ai::ProviderKind::Anthropic
+        && legacy_claude_allowed(settings)
     {
-        resolve_api_key(settings_api_key)
-    } else {
-        None
+        return Ok(get_api_key_from_keychain()?
+            .or_else(|| settings.api_key.clone().filter(|k| !k.is_empty())));
     }
-}
-
-/// Validate the API key by making a test request to the Claude API
-pub async fn validate_api_key(api_key: &str, anthropic_base_url: &str) -> Result<bool, String> {
-    let client = crate::utils::streaming::anthropic_http_client();
-    let messages_url = crate::utils::streaming::anthropic_messages_url(anthropic_base_url)?;
-
-    let response = client
-        .post(messages_url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .json(&serde_json::json!({
-            "model": "claude-haiku-5-5",
-            "max_tokens": 1,
-            "messages": [{"role": "user", "content": "test"}]
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {}", e))?;
-
-    // 200 = valid, 401 = invalid key, 429 = rate limited (but key is valid)
-    // 400 = bad request (but key might still be valid)
-    match response.status().as_u16() {
-        200 | 429 | 400 => Ok(true),
-        401 => Ok(false),
-        status => {
-            log::warn!("API validation returned unexpected status: {}", status);
-            Ok(true) // Assume valid if we get an unexpected status
-        }
-    }
+    Ok(key)
 }

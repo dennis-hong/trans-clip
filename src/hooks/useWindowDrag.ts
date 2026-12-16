@@ -27,7 +27,7 @@ export function useWindowDrag(options?: UseWindowDragOptions) {
   }, []);
 
   const handleDragStart = useCallback((e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
+    if ((e.target as HTMLElement).closest("button, input, select, textarea, dialog")) return;
 
     setIsDragging(true);
     dragStartRef.current = { x: e.screenX, y: e.screenY };

@@ -1,8 +1,8 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DrawerPanel } from "./DrawerPanel";
 import { useClipboardStore } from "@/store";
-import type { ClipboardItem } from "@/types";
+import type { TextClip } from "@/types";
 
 const invokeMock = vi.fn();
 type Listener = (event: { payload: Record<string, string> }) => void;
@@ -29,8 +29,9 @@ vi.mock("@tauri-apps/api/window", () => ({
 
 vi.mock("@/components/Settings/SettingsPanel", () => ({ SettingsPanel: () => null }));
 
-function makeItem(id: string, content: string, isPinned = false): ClipboardItem {
+function makeItem(id: string, content: string, isPinned = false): TextClip {
   return {
+    kind: "text",
     id,
     content,
     contentPreview: content,
@@ -78,6 +79,171 @@ describe("DrawerPanel history actions", () => {
     Element.prototype.scrollBy = vi.fn();
   });
 
+  it("copies a protected card by ID only, without editing or sending the key to AI", async () => {
+    const translate = vi.fn();
+    const polish = vi.fn();
+    await renderPanel({ onTranslate: translate, onPolish: polish });
+    const item = { ...makeItem("secret-id", "••••••••"), protected: true, contentPreview: "OpenAI API 키" };
+    act(() => { useClipboardStore.setState({ items: [item] }); });
+    const card = await screen.findByRole("button", { name: "메모 🔒 OpenAI API 키 복사" });
+    expect(screen.getByText(/암호화된 기록/)).toBeVisible();
+    fireEvent.keyDown(window, { code: "Digit1", shiftKey: true });
+    fireEvent.keyDown(window, { code: "Digit1", ctrlKey: true });
+    expect(translate).not.toHaveBeenCalled();
+    expect(polish).not.toHaveBeenCalled();
+    fireEvent.click(card);
+    await screen.findByText("클립보드에 복사됨!");
+    expect(invokeMock).toHaveBeenCalledWith("copy_protected_clip", { id: "secret-id", paste: false });
+    expect(setClipboardCalls()).toHaveLength(0);
+  });
+
+  describe("image clips", () => {
+    const image = { kind: "image", id: "image-a", width: 1440, height: 900, imageSize: 64000,
+      copiedAt: new Date().toISOString(), isPinned: false, sourceApp: "Safari" };
+    const createUrl = vi.fn(() => "blob:test");
+    const revokeUrl = vi.fn();
+    const saveImage = vi.fn<() => Promise<boolean>>();
+
+    beforeEach(() => {
+      saveImage.mockReset().mockResolvedValue(true);
+      vi.stubGlobal("URL", class extends URL {
+        static createObjectURL = createUrl;
+        static revokeObjectURL = revokeUrl;
+      });
+      const original = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((cmd, args) => {
+        if (cmd === "get_clipboard_history") {
+          const items = args.kind === "text" ? ITEMS : args.kind === "image" ? [image] : [ITEMS[0], image];
+          return Promise.resolve({ items, total: items.length, hasMore: false });
+        }
+        if (cmd === "get_image_settings") return Promise.resolve({ enabled: true, count: 1, bytes: 65000 });
+        if (cmd === "get_clip_image") return Promise.resolve(new ArrayBuffer(4));
+        if (cmd === "save_clip_image") return saveImage();
+        return original(cmd, args);
+      });
+    });
+
+    afterEach(() => {
+      cleanup();
+      vi.unstubAllGlobals();
+    });
+
+    it("opens Space preview without copying and restores focus and scroll on Escape", async () => {
+      const onClose = vi.fn();
+      const { unmount } = render(<DrawerPanel isStealthMode onClose={onClose} />);
+      const card = await screen.findByRole("button", { name: /이미지 1440 × 900/ });
+      card.focus();
+      fireEvent.keyDown(card, { key: " ", code: "Space" });
+      const dialog = await screen.findByRole("dialog", { name: "이미지 미리보기" });
+      expect(invokeMock).toHaveBeenCalledWith("get_clip_image", { id: image.id, preview: true, regenerate: false });
+      expect(dialog).toHaveTextContent("Safari");
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "copy_clip_image")).toBe(false);
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(card).toHaveFocus();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      unmount();
+      expect(revokeUrl).toHaveBeenCalledWith("blob:test");
+    });
+
+    it("saves the selected image by ID without copying, closing or changing the filter", async () => {
+      const onClose = vi.fn();
+      await renderPanel({ onClose });
+      fireEvent.click(screen.getByRole("button", { name: "이미지" }));
+      fireEvent.click(await screen.findByRole("button", { name: "이미지 파일로 저장" }));
+      expect(await screen.findByText("PNG 파일로 저장했습니다.")).toBeVisible();
+      expect(invokeMock).toHaveBeenCalledWith("save_clip_image", { id: image.id });
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "copy_clip_image")).toBe(false);
+      expect(useClipboardStore.getState().filter).toBe("image");
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it("keeps the preview open after cancellation and lets the user retry a failed save", async () => {
+      await renderPanel();
+      fireEvent.click(screen.getByRole("button", { name: "이미지 미리보기" }));
+      const preview = await screen.findByRole("dialog");
+      const save = within(preview).getByRole("button", { name: "이미지 파일로 저장" });
+      saveImage.mockResolvedValueOnce(false).mockRejectedValueOnce("저장 위치를 확인해 주세요.");
+      fireEvent.click(save);
+      await waitFor(() => expect(save).toBeEnabled());
+      expect(screen.queryByText("PNG 파일로 저장했습니다.")).toBeNull();
+      fireEvent.click(save);
+      expect(await within(preview).findByText("저장 위치를 확인해 주세요.")).toBeVisible();
+      fireEvent.keyDown(preview, { code: "KeyS", metaKey: true });
+      expect(await within(preview).findByText("PNG 파일로 저장했습니다.")).toBeVisible();
+      expect(saveImage).toHaveBeenCalledTimes(3);
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "copy_clip_image")).toBe(false);
+    });
+
+    it("opens one save dialog for Command-S on a focused image and ignores key repeats", async () => {
+      const search = await renderPanel();
+      const card = screen.getByRole("button", { name: /이미지 1440/ });
+      const save = screen.getByRole("button", { name: "이미지 파일로 저장" });
+      const shortcut = { code: "KeyS", metaKey: true };
+      fireEvent.keyDown(search, shortcut);
+      card.focus();
+      fireEvent.keyDown(card, { ...shortcut, repeat: true });
+      fireEvent.keyDown(card, { ...shortcut, isComposing: true });
+      expect(saveImage).not.toHaveBeenCalled();
+      let finish!: (saved: boolean) => void;
+      saveImage.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      fireEvent.keyDown(card, shortcut);
+      expect(save).toBeDisabled();
+      fireEvent.keyDown(card, shortcut);
+      expect(saveImage).toHaveBeenCalledOnce();
+      await act(async () => { finish(false); });
+      expect(save).toBeEnabled();
+      expect(card).toHaveFocus();
+    });
+
+    it("uses filtered numbers for binary copies and excludes images from text shortcuts", async () => {
+      const translate = vi.fn();
+      const polish = vi.fn();
+      await renderPanel({ onTranslate: translate, onPolish: polish });
+      fireEvent.click(screen.getByRole("button", { name: "이미지" }));
+      await screen.findByRole("button", { name: /이미지 1440/ });
+      expect(screen.queryByRole("button", { name: "새 메모 만들기" })).toBeNull();
+      fireEvent.keyDown(window, { code: "Digit1", shiftKey: true });
+      fireEvent.keyDown(window, { code: "Digit1", ctrlKey: true });
+      expect(translate).not.toHaveBeenCalled();
+      expect(polish).not.toHaveBeenCalled();
+      fireEvent.keyDown(window, { code: "Digit1" });
+      await screen.findByText("클립보드에 복사됨!");
+      expect(invokeMock).toHaveBeenCalledWith("copy_clip_image", { id: image.id, paste: false });
+      expect(setClipboardCalls()).toHaveLength(0);
+    });
+
+    it("sends only the clip ID for direct paste and keeps failure visible", async () => {
+      const onClose = vi.fn();
+      await renderPanel({ onClose });
+      fireEvent.click(screen.getByRole("button", { name: "이미지 미리보기" }));
+      const preview = await screen.findByRole("dialog");
+      invokeMock.mockRejectedValueOnce("클립보드가 바뀌어 붙여넣기를 중단했습니다.");
+      fireEvent.click(within(preview).getByRole("button", { name: "붙여넣기" }));
+      await screen.findByText(/클립보드가 바뀌어/);
+      expect(invokeMock).toHaveBeenCalledWith("copy_clip_image", { id: image.id, paste: true });
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it("requests opt-in before collecting any images", async () => {
+      let enabled = false;
+      const original = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((cmd, args) => {
+        if (cmd === "get_clipboard_history" && args.kind === "image") {
+          return Promise.resolve({ items: [], total: 0, hasMore: false });
+        }
+        if (cmd === "get_image_settings") return Promise.resolve({ enabled, count: 0, bytes: 0 });
+        if (cmd === "set_image_capture") enabled = args.enabled;
+        return original(cmd, args);
+      });
+      await renderPanel();
+      fireEvent.click(screen.getByRole("button", { name: "이미지" }));
+      fireEvent.click(await screen.findByRole("button", { name: "이미지 기록 켜기" }));
+      await screen.findByText(/화면 일부를 복사/);
+      expect(invokeMock).toHaveBeenCalledWith("set_image_capture", { enabled: true });
+    });
+  });
+
   it("retries a failed page in place and focuses the first new card without copying", async () => {
     invokeMock.mockResolvedValueOnce({ items: ITEMS.slice(0, 1), total: 2, hasMore: true });
     await renderPanel();
@@ -104,7 +270,8 @@ describe("DrawerPanel history actions", () => {
     fireEvent.click(trigger);
     const help = screen.getByRole("region", { name: "단축키 도움말" });
     expect(help).toHaveFocus();
-    expect(within(help).getAllByRole("listitem")).toHaveLength(10);
+    expect(within(help).getAllByRole("listitem")).toHaveLength(12);
+    expect(within(help).getByText("⌘S").closest("li")).toHaveTextContent("선택한 이미지 파일로 저장");
     fireEvent.keyDown(help, { key: "1", code: "Digit1" });
     expect(setClipboardCalls()).toHaveLength(0);
     fireEvent.keyDown(help, { key: "Escape" });

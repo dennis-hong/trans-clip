@@ -4,22 +4,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { relaunch } from "@tauri-apps/plugin-process";
 import type { PermissionStatus } from "@/types";
 
-const DEFERRED_KEY = "transclip.accessibility.deferred";
 const PANE_NAMES = {
   accessibility: "손쉬운 사용",
   deviceControl: "기기 제어 및 데이터 접근",
   appPicker: "시스템 및 앱 보호 무시",
 };
-
-// Storage may be disabled or full. It must never prevent the app from opening.
-function shouldOfferSetup(granted: boolean) {
-  try {
-    if (granted) localStorage.removeItem(DEFERRED_KEY);
-    return !granted && !localStorage.getItem(DEFERRED_KEY);
-  } catch {
-    return !granted;
-  }
-}
 
 export function useAccessibility(hasActiveView: boolean) {
   const [permission, setPermission] = useState<PermissionStatus | null>(null);
@@ -29,11 +18,15 @@ export function useAccessibility(hasActiveView: boolean) {
   const [opening, setOpening] = useState(false);
   const request = useRef<symbol | null>(null);
   const monitoring = useRef(false);
+  const firstRun = useRef<Promise<boolean> | null>(null);
   const startupWindow = useRef<boolean | null>(null);
 
   const refresh = useCallback(async () => {
     const current = Symbol();
     request.current = current;
+    firstRun.current ??= invoke<boolean>("needs_onboarding").catch(() => false);
+    const freshInstall = (await firstRun.current) === true;
+    if (current !== request.current) return;
     let status: PermissionStatus;
     try {
       status = await invoke<PermissionStatus>("check_accessibility_permission");
@@ -41,12 +34,11 @@ export function useAccessibility(hasActiveView: boolean) {
       if (current !== request.current) return;
       console.error("Failed to check accessibility permission:", err);
       setError("권한을 확인하지 못했습니다. 다시 확인해 주세요.");
-      setOnboarding((previous) => previous ?? false);
+      setOnboarding((previous) => previous ?? freshInstall);
       return;
     }
     if (current !== request.current) return;
     setError("");
-    const needsSetup = shouldOfferSetup(status.granted);
     if (status.granted) {
       if (!monitoring.current) {
         try {
@@ -63,7 +55,7 @@ export function useAccessibility(hasActiveView: boolean) {
     }
     setRestartRequired(status.granted && !monitoring.current);
     setPermission(status);
-    setOnboarding((previous) => previous ?? needsSetup);
+    setOnboarding((previous) => previous ?? freshInstall);
   }, []);
 
   useEffect(() => {
@@ -98,16 +90,12 @@ export function useAccessibility(hasActiveView: boolean) {
   }, [hasActiveView, onboarding]);
 
   const dismiss = useCallback(() => {
-    if (!permission?.granted) {
-      try {
-        localStorage.setItem(DEFERRED_KEY, "1");
-      } catch (err) {
-        console.warn("Could not save permission deferral:", err);
-      }
-    }
+    void invoke("complete_onboarding").catch((err) => {
+      console.warn("Could not save setup completion:", err);
+    });
     setError("");
     setOnboarding(false);
-  }, [permission?.granted]);
+  }, []);
 
   const open = async () => {
     setOpening(true);

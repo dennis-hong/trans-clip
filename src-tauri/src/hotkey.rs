@@ -443,6 +443,12 @@ mod macos {
         if let Some(app_handle) = APP_HANDLE.get() {
             // Get clipboard text
             match get_clipboard_text() {
+                Ok(text) if crate::protected_clips::label(&text).is_some() => {
+                    let _ = app_handle.emit("show_history", ());
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        show_window_at_position(&window);
+                    }
+                }
                 Ok(text) if !text.trim().is_empty() => {
                     let payload = DoubleCopyPayload {
                         text,
@@ -483,6 +489,8 @@ mod macos {
                         log::info!("Window is visible, hiding it (toggle)");
                         if let Err(err) = window.hide() {
                             log::warn!("Failed to hide window during toggle: {}", err);
+                        } else {
+                            let _ = app_handle.emit("history_hidden", ());
                         }
                         return;
                     }
@@ -521,6 +529,12 @@ mod macos {
 
             // Get clipboard text
             match get_clipboard_text() {
+                Ok(text) if crate::protected_clips::label(&text).is_some() => {
+                    let _ = app_handle.emit("show_history", ());
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        show_window_at_position(&window);
+                    }
+                }
                 Ok(text) if !text.trim().is_empty() => {
                     let payload = PolishPayload {
                         text,
@@ -577,15 +591,13 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 fn get_clipboard_text() -> Result<String, String> {
-    use std::process::Command;
-
-    let output = Command::new("pbpaste")
-        .env("LANG", "en_US.UTF-8")
-        .env("LC_ALL", "en_US.UTF-8")
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    String::from_utf8(output.stdout).map_err(|e| e.to_string())
+    let count = crate::pasteboard::change_count();
+    match crate::pasteboard::read(false)? {
+        Some(crate::pasteboard::Clip::Text(text)) if count == crate::pasteboard::change_count() => {
+            Ok(text)
+        }
+        _ => Ok(String::new()),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

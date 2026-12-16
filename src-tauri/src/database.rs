@@ -1,12 +1,53 @@
-use crate::ai::{
-    normalize_provider_base_url, ApiInterface, EndpointMode, ProviderKind, ANTHROPIC_PROVIDER_ID,
-    DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_GOOGLE_BASE_URL, DEFAULT_OPENAI_BASE_URL,
-    GOOGLE_PROVIDER_ID, OPENAI_PROVIDER_ID,
-};
+use crate::ai::{ApiInterface, AuthScheme, ProviderKind};
 use sqlx::{sqlite::SqlitePoolOptions, Pool, Sqlite};
 use std::path::Path;
 
 const DEFAULT_PREFERRED_MODEL: &str = "claude-haiku-5-5";
+
+// Keep the catalogue used for both seeding and selection in one place. Older
+// user-defined profiles stay in the database but are never sent to providers.
+const MODELS: &[(ProviderKind, &str, &str, i32)] = &[
+    (
+        ProviderKind::Anthropic,
+        "claude-opus-5-5",
+        "Claude Opus 5.5",
+        10,
+    ),
+    (
+        ProviderKind::Anthropic,
+        "claude-sonnet-5-5",
+        "Claude Sonnet 5.5",
+        20,
+    ),
+    (
+        ProviderKind::Anthropic,
+        "claude-haiku-5-5",
+        "Claude Haiku 5.5",
+        30,
+    ),
+    (ProviderKind::OpenAi, "gpt-6.1-sol", "GPT-6.1 Sol", 100),
+    (ProviderKind::OpenAi, "gpt-6-luna", "GPT-6 Luna", 110),
+    (
+        ProviderKind::Google,
+        "gemini-3.1-pro-preview",
+        "Gemini 3.1 Pro (Preview)",
+        200,
+    ),
+    (
+        ProviderKind::Google,
+        "gemini-3.8-flash",
+        "Gemini 3.8 Flash",
+        210,
+    ),
+];
+
+fn model_provider(profile: &str) -> Option<ProviderKind> {
+    let (id, model) = profile.split_once(':')?;
+    MODELS
+        .iter()
+        .find(|(kind, name, _, _)| kind.as_db_value() == id && *name == model)
+        .map(|entry| entry.0)
+}
 
 /// Room for a full 10,000-character translation (thinking tokens count toward it too).
 const DEFAULT_MAX_OUTPUT_TOKENS: i32 = 16384;
@@ -70,6 +111,7 @@ const RETIRED_MODELS: [(ModelRef, ModelRef); 11] = [
 
 pub struct Database {
     pub pool: Pool<Sqlite>,
+    pub(crate) vault: tokio::sync::OnceCell<crate::protected_clips::Vault>,
 }
 
 fn is_duplicate_column_error(err: &sqlx::Error, column_name: &str) -> bool {
@@ -87,10 +129,24 @@ impl Database {
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA secure_delete = ON")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA foreign_keys = ON")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect(&db_url)
             .await?;
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            vault: Default::default(),
+        };
         db.run_migrations().await?;
         db.ensure_default_settings().await?;
         db.ensure_ai_provider_defaults().await?;
@@ -217,7 +273,49 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // Migration: add api_key column if it doesn't exist (for existing databases)
+        // Existing text history and user settings are preserved across upgrades.
+        for (statement, column) in [
+            ("ALTER TABLE clipboard_items ADD COLUMN key_fingerprint BLOB", "key_fingerprint"),
+            ("ALTER TABLE user_settings ADD COLUMN last_app_version TEXT DEFAULT 'legacy'", "last_app_version"),
+            ("ALTER TABLE user_settings ADD COLUMN history_key_id TEXT", "history_key_id"),
+            ("ALTER TABLE user_settings ADD COLUMN needs_ai_reconnect INTEGER NOT NULL DEFAULT 0", "needs_ai_reconnect"),
+            // Existing installations have already completed setup.
+            (
+                "ALTER TABLE user_settings ADD COLUMN onboarding_completed INTEGER NOT NULL DEFAULT 1",
+                "onboarding_completed",
+            ),
+            (
+                "ALTER TABLE user_settings ADD COLUMN capture_images INTEGER NOT NULL DEFAULT 0",
+                "capture_images",
+            ),
+            (
+                "ALTER TABLE clipboard_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'",
+                "kind",
+            ),
+        ] {
+            if let Err(err) = sqlx::query(statement).execute(&self.pool).await {
+                if !is_duplicate_column_error(&err, column) {
+                    return Err(err);
+                }
+            }
+        }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_clipboard_secret ON clipboard_items(key_fingerprint)
+             WHERE kind = 'secret'",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS clipboard_images (
+            clip_id TEXT PRIMARY KEY REFERENCES clipboard_items(id) ON DELETE CASCADE,
+            width INTEGER NOT NULL, height INTEGER NOT NULL, pixel_hash BLOB NOT NULL,
+            png BLOB NOT NULL, thumbnail BLOB NOT NULL,
+            UNIQUE(width, height, pixel_hash)
+        )",
+        )
+        .execute(&self.pool)
+        .await?;
+
         match sqlx::query("ALTER TABLE user_settings ADD COLUMN api_key TEXT")
             .execute(&self.pool)
             .await
@@ -396,7 +494,7 @@ impl Database {
         // Insert default settings if not exists
         sqlx::query(
             r#"
-            INSERT OR IGNORE INTO user_settings (id, preferred_model) VALUES ('default', ?)
+            INSERT OR IGNORE INTO user_settings (id, preferred_model, onboarding_completed, last_app_version) VALUES ('default', ?, 0, NULL)
             "#,
         )
         .bind(DEFAULT_PREFERRED_MODEL)
@@ -406,131 +504,85 @@ impl Database {
         Ok(())
     }
 
+    // A newly installed app has NULL. An existing version without this column
+    // gets the migration default, including releases predating the updater UI.
+    pub async fn record_launch(&self, version: &str) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT last_app_version FROM user_settings WHERE id='default'")
+                .fetch_one(&mut *tx)
+                .await?;
+        sqlx::query("UPDATE user_settings SET last_app_version=? WHERE id='default'")
+            .bind(version)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(previous.is_some_and(|old| old != version))
+    }
+
+    pub async fn needs_onboarding(&self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT onboarding_completed = 0 FROM user_settings WHERE id = 'default'",
+        )
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    pub async fn complete_onboarding(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE user_settings SET onboarding_completed = 1 WHERE id = 'default'")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn ensure_ai_provider_defaults(&self) -> Result<(), sqlx::Error> {
+        // Persist the decision before normalizing old routes. A provider key may
+        // already be stored, but only an explicit selection can change recipients.
+        sqlx::query("UPDATE user_settings SET needs_ai_reconnect=1 WHERE id='default' AND (
+            EXISTS (SELECT 1 FROM ai_provider_configs WHERE id IN ('openai','anthropic','google')
+                AND (endpoint_mode!='public' OR
+                     (id='openai' AND base_url!=?1) OR (id='anthropic' AND base_url!=?2)
+                     OR (id='google' AND base_url!=?3)))
+            OR (NOT EXISTS (SELECT 1 FROM ai_provider_configs WHERE id='anthropic')
+                AND rtrim(anthropic_base_url, '/') NOT IN ('https://api.anthropic.com','https://api.anthropic.com/v1','https://api.anthropic.com/v1/messages'))
+        )")
+        .bind(ProviderKind::OpenAi.default_base_url())
+        .bind(ProviderKind::Anthropic.default_base_url())
+        .bind(ProviderKind::Google.default_base_url())
+        .execute(&self.pool).await?;
+
+        for (kind, label) in [
+            (ProviderKind::OpenAi, "OpenAI"),
+            (ProviderKind::Anthropic, "Claude"),
+            (ProviderKind::Google, "Gemini"),
+        ] {
+            self.ensure_provider_config(kind, label).await?;
+        }
+
+        for &(kind, model, name, order) in MODELS {
+            let provider = kind.as_db_value();
+            self.ensure_model_profile(
+                &format!("{provider}:{model}"),
+                provider,
+                name,
+                model,
+                kind.default_api_interface(),
+                order,
+            )
+            .await?;
+        }
+
         let settings = self.get_settings().await?;
-        let anthropic_base_url =
-            normalize_provider_base_url(ProviderKind::Anthropic, &settings.anthropic_base_url)
-                .unwrap_or_else(|err| {
-                    log::warn!(
-                        "Failed to normalize legacy Anthropic endpoint during AI provider seed: {}",
-                        err
-                    );
-                    DEFAULT_ANTHROPIC_BASE_URL.to_string()
-                });
-        let anthropic_endpoint_mode = if anthropic_base_url == DEFAULT_ANTHROPIC_BASE_URL {
-            EndpointMode::Public
-        } else {
-            EndpointMode::Custom
-        };
-
-        self.ensure_provider_config(
-            ANTHROPIC_PROVIDER_ID,
-            "Anthropic",
-            ProviderKind::Anthropic,
-            anthropic_endpoint_mode,
-            &anthropic_base_url,
-        )
-        .await?;
-        self.ensure_provider_config(
-            OPENAI_PROVIDER_ID,
-            "OpenAI",
-            ProviderKind::OpenAi,
-            EndpointMode::Public,
-            DEFAULT_OPENAI_BASE_URL,
-        )
-        .await?;
-        self.ensure_provider_config(
-            GOOGLE_PROVIDER_ID,
-            "Google Gemini",
-            ProviderKind::Google,
-            EndpointMode::Public,
-            DEFAULT_GOOGLE_BASE_URL,
-        )
-        .await?;
-
-        let preferred_profile_id = format!("anthropic:{}", settings.preferred_model);
-        self.ensure_model_profile(
-            &preferred_profile_id,
-            ANTHROPIC_PROVIDER_ID,
-            &default_anthropic_model_display_name(&settings.preferred_model),
-            &settings.preferred_model,
-            ProviderKind::Anthropic.default_api_interface(),
-            1,
-        )
-        .await?;
-
-        for (id, display_name, model_id, sort_order) in [
-            (
-                "anthropic:claude-opus-5-5",
-                "Claude Opus 5.5",
-                "claude-opus-5-5",
-                10,
-            ),
-            (
-                "anthropic:claude-sonnet-5-5",
-                "Claude Sonnet 5.5",
-                "claude-sonnet-5-5",
-                20,
-            ),
-            (
-                "anthropic:claude-haiku-5-5",
-                "Claude Haiku 5.5",
-                "claude-haiku-5-5",
-                30,
-            ),
-        ] {
-            self.ensure_model_profile(
-                id,
-                ANTHROPIC_PROVIDER_ID,
-                display_name,
-                model_id,
-                ProviderKind::Anthropic.default_api_interface(),
-                sort_order,
-            )
-            .await?;
-        }
-
-        for (id, display_name, model_id, sort_order) in [
-            ("openai:gpt-6.1-sol", "GPT-6.1 Sol", "gpt-6.1-sol", 100),
-            ("openai:gpt-6-luna", "GPT-6 Luna", "gpt-6-luna", 110),
-        ] {
-            self.ensure_model_profile(
-                id,
-                OPENAI_PROVIDER_ID,
-                display_name,
-                model_id,
-                ProviderKind::OpenAi.default_api_interface(),
-                sort_order,
-            )
-            .await?;
-        }
-
-        for (id, display_name, model_id, sort_order) in [
-            (
-                "google:gemini-3.1-pro-preview",
-                "Gemini 3.1 Pro (Preview)",
-                "gemini-3.1-pro-preview",
-                200,
-            ),
-            (
-                "google:gemini-3.8-flash",
-                "Gemini 3.8 Flash",
-                "gemini-3.8-flash",
-                210,
-            ),
-        ] {
-            self.ensure_model_profile(
-                id,
-                GOOGLE_PROVIDER_ID,
-                display_name,
-                model_id,
-                ProviderKind::Google.default_api_interface(),
-                sort_order,
-            )
-            .await?;
-        }
-
-        if settings.preferred_model_profile_id.is_none() {
+        if settings
+            .preferred_model_profile_id
+            .as_deref()
+            .and_then(model_provider)
+            .is_none()
+        {
+            let mut preferred_profile_id = format!("anthropic:{}", settings.preferred_model);
+            if model_provider(&preferred_profile_id).is_none() {
+                preferred_profile_id = format!("anthropic:{DEFAULT_PREFERRED_MODEL}");
+            }
             sqlx::query(
                 "UPDATE user_settings SET preferred_model_profile_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 'default'",
             )
@@ -574,24 +626,25 @@ impl Database {
 
     async fn ensure_provider_config(
         &self,
-        id: &str,
-        display_name: &str,
         provider_kind: ProviderKind,
-        endpoint_mode: EndpointMode,
-        base_url: &str,
+        display_name: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
-            INSERT OR IGNORE INTO ai_provider_configs
+            INSERT INTO ai_provider_configs
                 (id, display_name, provider_kind, endpoint_mode, base_url, auth_scheme, enabled)
-            VALUES (?, ?, ?, ?, ?, ?, 1)
+            VALUES (?, ?, ?, 'public', ?, ?, 1)
+            ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name,
+                provider_kind = excluded.provider_kind, endpoint_mode = 'public',
+                base_url = excluded.base_url, enabled = 1,
+                auth_scheme = CASE WHEN excluded.id = 'openai' AND ai_provider_configs.auth_scheme = 'chatgpt_oauth'
+                    THEN 'chatgpt_oauth' ELSE excluded.auth_scheme END
             "#,
         )
-        .bind(id)
+        .bind(provider_kind.as_db_value())
         .bind(display_name)
         .bind(provider_kind.as_db_value())
-        .bind(endpoint_mode.as_db_value())
-        .bind(base_url)
+        .bind(provider_kind.default_base_url())
         .bind(provider_kind.default_auth_scheme().as_db_value())
         .execute(&self.pool)
         .await?;
@@ -610,9 +663,12 @@ impl Database {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
-            INSERT OR IGNORE INTO ai_model_profiles
+            INSERT INTO ai_model_profiles
                 (id, provider_config_id, display_name, model_id, api_interface, supports_streaming, max_output_tokens, sort_order)
             VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET provider_config_id = excluded.provider_config_id,
+                model_id = excluded.model_id, display_name = excluded.display_name,
+                api_interface = excluded.api_interface, supports_streaming = 1
             "#,
         )
         .bind(id)
@@ -637,51 +693,32 @@ impl Database {
         limit: i32,
         offset: i32,
         search_query: Option<&str>,
+        kind: Option<&str>,
     ) -> Result<(Vec<ClipboardItemRow>, i64), sqlx::Error> {
-        let items = if let Some(query) = search_query {
-            let search_pattern = format!("%{}%", query);
-            sqlx::query_as::<_, ClipboardItemRow>(
-                r#"
-                SELECT id, content, content_preview, copied_at, source_app, is_pinned, character_count, word_count, updated_at
-                FROM clipboard_items
-                WHERE content LIKE ?
-                ORDER BY is_pinned DESC, copied_at DESC
-                LIMIT ? OFFSET ?
-                "#,
-            )
-            .bind(&search_pattern)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query_as::<_, ClipboardItemRow>(
-                r#"
-                SELECT id, content, content_preview, copied_at, source_app, is_pinned, character_count, word_count, updated_at
-                FROM clipboard_items
-                ORDER BY is_pinned DESC, copied_at DESC
-                LIMIT ? OFFSET ?
-                "#,
-            )
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?
-        };
-
-        let total: (i64,) = if let Some(query) = search_query {
-            let search_pattern = format!("%{}%", query);
-            sqlx::query_as("SELECT COUNT(*) FROM clipboard_items WHERE content LIKE ?")
-                .bind(&search_pattern)
-                .fetch_one(&self.pool)
-                .await?
-        } else {
-            sqlx::query_as("SELECT COUNT(*) FROM clipboard_items")
-                .fetch_one(&self.pool)
-                .await?
-        };
-
-        Ok((items, total.0))
+        let filter = "FROM clipboard_items c LEFT JOIN clipboard_images i ON c.id = i.clip_id
+            WHERE (?1 IS NULL OR c.kind = ?1 OR (?1='text' AND c.kind='secret')) AND (?2 IS NULL OR
+                CASE WHEN c.kind = 'text' THEN c.content
+                     WHEN c.kind = 'secret' THEN c.content_preview || ' ' || COALESCE(c.source_app, '')
+                     ELSE COALESCE(c.source_app, '') || ' ' || i.width || '×' || i.height END LIKE ?2)";
+        let query = search_query.map(|q| format!("%{q}%"));
+        let mut tx = self.pool.begin().await?;
+        let items = sqlx::query_as::<_, ClipboardItemRow>(&format!(
+            "SELECT c.*, i.width, i.height, length(i.png) AS image_size {filter}
+             ORDER BY c.is_pinned DESC, c.copied_at DESC, c.id DESC LIMIT ?3 OFFSET ?4"
+        ))
+        .bind(kind)
+        .bind(&query)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        let total = sqlx::query_scalar(&format!("SELECT COUNT(*) {filter}"))
+            .bind(kind)
+            .bind(query)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((items, total))
     }
 
     pub async fn insert_clipboard_item(&self, item: &ClipboardItemRow) -> Result<(), sqlx::Error> {
@@ -761,7 +798,7 @@ impl Database {
             WHERE id IN (
                 SELECT id FROM clipboard_items
                 WHERE is_pinned = 0
-                ORDER BY copied_at DESC
+                ORDER BY copied_at DESC, id DESC
                 LIMIT -1 OFFSET ?
             )
             "#,
@@ -778,19 +815,21 @@ impl Database {
         &self,
         content: &str,
     ) -> Result<Option<String>, sqlx::Error> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM clipboard_items WHERE content = ? LIMIT 1")
-                .bind(content)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM clipboard_items WHERE kind = 'text' AND content = ? LIMIT 1",
+        )
+        .bind(content)
+        .fetch_optional(&self.pool)
+        .await?;
 
         Ok(row.map(|(id,)| id))
     }
 
     /// Update the timestamp of an existing clipboard item (move to top)
     pub async fn update_clipboard_item_timestamp(&self, id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE clipboard_items SET copied_at = CURRENT_TIMESTAMP WHERE id = ?")
+        sqlx::query("UPDATE clipboard_items SET copied_at = ?2 WHERE id = ?1")
             .bind(id)
+            .bind(chrono::Utc::now().to_rfc3339())
             .execute(&self.pool)
             .await?;
 
@@ -842,7 +881,7 @@ impl Database {
             r#"
             UPDATE clipboard_items
             SET content = ?, content_preview = ?, character_count = ?, word_count = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
+            WHERE id = ? AND kind = 'text'
             "#,
         )
         .bind(content)
@@ -867,9 +906,9 @@ impl Database {
     ) -> Result<Option<ClipboardItemRow>, sqlx::Error> {
         sqlx::query_as::<_, ClipboardItemRow>(
             r#"
-            SELECT id, content, content_preview, copied_at, source_app, is_pinned, character_count, word_count, updated_at
-            FROM clipboard_items
-            WHERE id = ?
+            SELECT c.*, i.width, i.height, length(i.png) AS image_size
+            FROM clipboard_items c LEFT JOIN clipboard_images i ON c.id = i.clip_id
+            WHERE c.id = ?
             "#,
         )
         .bind(id)
@@ -1230,7 +1269,7 @@ impl Database {
             r#"
             SELECT id, max_history_count, preferred_model, auto_detect_language, double_press_interval,
                    translation_cache_days, show_source_app, popup_position, launch_at_login, paste_delay_ms,
-                   anthropic_base_url, preferred_model_profile_id, api_key, updated_at
+                   anthropic_base_url, preferred_model_profile_id, needs_ai_reconnect, api_key, updated_at
             FROM user_settings
             WHERE id = 'default'
             "#,
@@ -1244,7 +1283,6 @@ impl Database {
             r#"
             UPDATE user_settings SET
                 max_history_count = ?,
-                preferred_model = ?,
                 auto_detect_language = ?,
                 double_press_interval = ?,
                 translation_cache_days = ?,
@@ -1252,14 +1290,11 @@ impl Database {
                 popup_position = ?,
                 launch_at_login = ?,
                 paste_delay_ms = ?,
-                anthropic_base_url = ?,
-                preferred_model_profile_id = ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = 'default'
             "#,
         )
         .bind(settings.max_history_count)
-        .bind(&settings.preferred_model)
         .bind(settings.auto_detect_language)
         .bind(settings.double_press_interval)
         .bind(settings.translation_cache_days)
@@ -1267,8 +1302,6 @@ impl Database {
         .bind(&settings.popup_position)
         .bind(settings.launch_at_login)
         .bind(settings.paste_delay_ms)
-        .bind(&settings.anthropic_base_url)
-        .bind(&settings.preferred_model_profile_id)
         .execute(&self.pool)
         .await?;
 
@@ -1281,6 +1314,7 @@ impl Database {
             SELECT id, display_name, provider_kind, endpoint_mode, base_url, auth_scheme,
                    enabled, created_at, updated_at
             FROM ai_provider_configs
+            WHERE id IN ('openai', 'anthropic', 'google')
             ORDER BY CASE provider_kind
                 WHEN 'anthropic' THEN 1
                 WHEN 'openai' THEN 2
@@ -1310,35 +1344,26 @@ impl Database {
         .await
     }
 
-    pub async fn update_ai_provider_config(
-        &self,
-        id: &str,
-        endpoint_mode: &str,
-        base_url: &str,
-        auth_scheme: &str,
-        enabled: bool,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            UPDATE ai_provider_configs
-            SET endpoint_mode = ?, base_url = ?, auth_scheme = ?, enabled = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            "#,
-        )
-        .bind(endpoint_mode)
-        .bind(base_url)
-        .bind(auth_scheme)
-        .bind(if enabled { 1 } else { 0 })
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+    pub async fn set_ai_connection(&self, profile_id: &str, chatgpt: bool) -> Result<(), String> {
+        let kind = model_provider(profile_id).ok_or("지원하지 않는 모델입니다.")?;
+        let scheme = match (chatgpt, kind) {
+            (true, ProviderKind::OpenAi) => AuthScheme::ChatGptOAuth,
+            (true, _) => {
+                return Err("ChatGPT 로그인은 OpenAI 모델에서만 사용할 수 있습니다.".into())
+            }
+            (false, _) => kind.default_auth_scheme(),
+        };
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE ai_provider_configs SET auth_scheme = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(scheme.as_db_value()).bind(kind.as_db_value())
+            .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE user_settings SET preferred_model_profile_id = ?, needs_ai_reconnect = 0, updated_at = CURRENT_TIMESTAMP WHERE id = 'default'")
+            .bind(profile_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())
     }
 
     pub async fn get_ai_model_profiles(&self) -> Result<Vec<AiModelProfileRow>, sqlx::Error> {
-        sqlx::query_as::<_, AiModelProfileRow>(
+        let profiles = sqlx::query_as::<_, AiModelProfileRow>(
             r#"
             SELECT id, provider_config_id, display_name, model_id, api_interface,
                    supports_streaming, max_output_tokens, sort_order, created_at, updated_at
@@ -1347,13 +1372,20 @@ impl Database {
             "#,
         )
         .fetch_all(&self.pool)
-        .await
+        .await?;
+        Ok(profiles
+            .into_iter()
+            .filter(|profile| model_provider(&profile.id).is_some())
+            .collect())
     }
 
     pub async fn get_ai_model_profile(
         &self,
         id: &str,
     ) -> Result<Option<AiModelProfileRow>, sqlx::Error> {
+        if model_provider(id).is_none() {
+            return Ok(None);
+        }
         sqlx::query_as::<_, AiModelProfileRow>(
             r#"
             SELECT id, provider_config_id, display_name, model_id, api_interface,
@@ -1365,92 +1397,6 @@ impl Database {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-    }
-
-    pub async fn insert_ai_model_profile(
-        &self,
-        profile: &AiModelProfileRow,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            INSERT INTO ai_model_profiles (
-                id, provider_config_id, display_name, model_id, api_interface,
-                supports_streaming, max_output_tokens, sort_order
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&profile.id)
-        .bind(&profile.provider_config_id)
-        .bind(&profile.display_name)
-        .bind(&profile.model_id)
-        .bind(&profile.api_interface)
-        .bind(profile.supports_streaming)
-        .bind(profile.max_output_tokens)
-        .bind(profile.sort_order)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    pub async fn update_ai_model_profile(
-        &self,
-        profile: &AiModelProfileRow,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            UPDATE ai_model_profiles
-            SET provider_config_id = ?, display_name = ?, model_id = ?, api_interface = ?,
-                supports_streaming = ?, max_output_tokens = ?, sort_order = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            "#,
-        )
-        .bind(&profile.provider_config_id)
-        .bind(&profile.display_name)
-        .bind(&profile.model_id)
-        .bind(&profile.api_interface)
-        .bind(profile.supports_streaming)
-        .bind(profile.max_output_tokens)
-        .bind(profile.sort_order)
-        .bind(&profile.id)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    pub async fn delete_ai_model_profile(&self, id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM ai_model_profiles WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    // ============================================
-    // API Key Operations
-    // ============================================
-
-    pub async fn get_api_key(&self) -> Result<Option<String>, sqlx::Error> {
-        let row: (Option<String>,) =
-            sqlx::query_as("SELECT api_key FROM user_settings WHERE id = 'default'")
-                .fetch_one(&self.pool)
-                .await?;
-
-        Ok(row.0)
-    }
-
-    pub async fn set_api_key(&self, api_key: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE user_settings SET api_key = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 'default'"
-        )
-        .bind(api_key)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
     }
 
     pub async fn delete_api_key(&self) -> Result<(), sqlx::Error> {
@@ -1517,6 +1463,10 @@ impl Database {
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct ClipboardItemRow {
+    pub kind: String,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub image_size: Option<i64>,
     pub id: String,
     pub content: String,
     pub content_preview: String,
@@ -1570,8 +1520,21 @@ pub struct UserSettingsRow {
     pub paste_delay_ms: i32,
     pub anthropic_base_url: String,
     pub preferred_model_profile_id: Option<String>,
+    pub needs_ai_reconnect: i32,
     pub api_key: Option<String>,
     pub updated_at: String,
+}
+
+impl UserSettingsRow {
+    pub fn allow_ai_request(&self, text: &str) -> Result<(), String> {
+        if self.needs_ai_reconnect != 0 {
+            return Err("이전 AI 연결이 변경되었습니다. 설정 → AI 연결에서 사용할 서비스를 직접 선택해 주세요.".into());
+        }
+        if crate::protected_clips::label(text).is_some() {
+            return Err("API 키가 포함된 텍스트는 AI에 전송하지 않습니다.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -1601,15 +1564,6 @@ pub struct AiModelProfileRow {
     pub updated_at: String,
 }
 
-fn default_anthropic_model_display_name(model_id: &str) -> String {
-    match model_id {
-        "claude-opus-5-5" => "Claude Opus 5.5".to_string(),
-        "claude-sonnet-5-5" => "Claude Sonnet 5.5".to_string(),
-        "claude-haiku-5-5" => "Claude Haiku 5.5".to_string(),
-        _ => model_id.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{ClipboardItemRow, Database, DEFAULT_PREFERRED_MODEL};
@@ -1626,6 +1580,10 @@ mod tests {
         let db = Database::new(&path).await.expect("db should initialize");
 
         let pinned = ClipboardItemRow {
+            kind: "text".into(),
+            width: None,
+            height: None,
+            image_size: None,
             id: "pinned".to_string(),
             content: "pinned".to_string(),
             content_preview: "pinned".to_string(),
@@ -1643,6 +1601,10 @@ mod tests {
         for idx in 0..5 {
             let content = format!("unpinned-{idx}");
             let item = ClipboardItemRow {
+                kind: "text".into(),
+                width: None,
+                height: None,
+                image_size: None,
                 id: format!("unpinned-{idx}"),
                 content: content.clone(),
                 content_preview: content,
@@ -1663,7 +1625,7 @@ mod tests {
             .expect("cleanup should succeed");
 
         let (items, total) = db
-            .get_clipboard_history(50, 0, None)
+            .get_clipboard_history(50, 0, None, None)
             .await
             .expect("should fetch history");
 
@@ -1682,7 +1644,7 @@ mod tests {
             "sk-ant-this-is-a-valid-looking-key"
         ));
         assert!(Database::validate_api_key_format(
-            "sk-this-is-a-valid-looking-gateway-key"
+            "sk-this-is-a-valid-looking-provider-key"
         ));
         assert!(Database::validate_api_key_format(
             "AIzaSyValidLookingGoogleKey"
@@ -1701,6 +1663,72 @@ mod tests {
         assert_eq!(settings.preferred_model, DEFAULT_PREFERRED_MODEL);
         assert_eq!(settings.anthropic_base_url, "https://api.anthropic.com");
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn setup_completion_and_connection_survive_restart() {
+        let path = test_db_path();
+        let db = Database::new(&path).await.unwrap();
+        assert!(db.needs_onboarding().await.unwrap());
+        assert!(!db.record_launch("0.1.30").await.unwrap());
+        assert!(!db.record_launch("0.1.30").await.unwrap());
+        assert!(db.record_launch("0.1.31").await.unwrap());
+        db.complete_onboarding().await.unwrap();
+        db.set_ai_connection("openai:gpt-6-luna", true)
+            .await
+            .unwrap();
+        assert!(db
+            .set_ai_connection("google:gemini-3.8-flash", true)
+            .await
+            .is_err());
+        assert!(db.set_ai_connection("openai:unknown", false).await.is_err());
+
+        sqlx::query("UPDATE ai_provider_configs SET endpoint_mode = 'custom', base_url = 'https://example.org' WHERE id = 'openai'")
+            .execute(&db.pool).await.unwrap();
+        let stale = db.get_ai_provider_config("openai").await.unwrap().unwrap();
+        assert_eq!(
+            crate::ai::ProviderConfig::try_from(stale).unwrap().base_url,
+            crate::ai::DEFAULT_OPENAI_BASE_URL
+        );
+        drop(db);
+
+        let db = Database::new(&path).await.unwrap();
+        assert!(!db.needs_onboarding().await.unwrap());
+        assert_eq!(
+            db.get_settings()
+                .await
+                .unwrap()
+                .preferred_model_profile_id
+                .as_deref(),
+            Some("openai:gpt-6-luna")
+        );
+        let provider = db.get_ai_provider_config("openai").await.unwrap().unwrap();
+        assert_eq!(provider.auth_scheme, "chatgpt_oauth");
+        assert_eq!(provider.endpoint_mode, "public");
+        assert_eq!(provider.base_url, crate::ai::DEFAULT_OPENAI_BASE_URL);
+        db.set_ai_connection("openai:gpt-6-luna", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_ai_provider_config("openai")
+                .await
+                .unwrap()
+                .unwrap()
+                .auth_scheme,
+            "bearer"
+        );
+        db.set_ai_connection("google:gemini-3.8-flash", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_settings()
+                .await
+                .unwrap()
+                .preferred_model_profile_id
+                .as_deref(),
+            Some("google:gemini-3.8-flash")
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -1804,7 +1832,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_legacy_anthropic_endpoint_into_provider_config() {
+    async fn ignores_legacy_anthropic_endpoint_and_key() {
         let path = test_db_path();
         let db_url = format!("sqlite:{}?mode=rwc", path.display());
         let pool = SqlitePoolOptions::new()
@@ -1860,8 +1888,29 @@ mod tests {
             settings.preferred_model_profile_id.as_deref(),
             Some("anthropic:claude-haiku-5-5")
         );
-        assert_eq!(anthropic.endpoint_mode, "custom");
-        assert_eq!(anthropic.base_url, "https://gateway.example/anthropic/v1");
+        assert_eq!(anthropic.endpoint_mode, "public");
+        assert_eq!(anthropic.base_url, "https://api.anthropic.com/v1");
+        assert!(!crate::keychain::legacy_claude_allowed(&settings));
+        assert!(db.record_launch("0.1.31").await.unwrap());
+        assert!(settings.allow_ai_request("sample").is_err());
+        drop(db);
+        let db = Database::new(&path).await.unwrap();
+        assert!(db
+            .get_settings()
+            .await
+            .unwrap()
+            .allow_ai_request("sample")
+            .is_err());
+        db.set_ai_connection("openai:gpt-6-luna", true)
+            .await
+            .unwrap();
+        assert!(db
+            .get_settings()
+            .await
+            .unwrap()
+            .allow_ai_request("sample")
+            .is_ok());
+        assert!(!db.needs_onboarding().await.unwrap());
 
         let _ = std::fs::remove_file(path);
     }

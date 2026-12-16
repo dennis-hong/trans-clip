@@ -7,10 +7,10 @@ import { useAccessibility } from "@/hooks/useAccessibility";
 import { DrawerPanel } from "@/components/DrawerPanel";
 import { TranslationPopup } from "@/components/TranslationPopup";
 import { PolishPopup } from "@/components/PolishPopup";
-import { useUpdateStore } from "@/store";
+import { useSettingsStore, useUpdateStore } from "@/store";
 import type { DoubleCopyPayload, PolishPayload, ShowHistoryPayload } from "@/types";
 
-type PopupMode = "none" | "translate" | "polish" | "history";
+type PopupMode = "none" | "hidden" | "translate" | "polish" | "history";
 
 function isPopupTextMode(mode: PopupMode): mode is "translate" | "polish" {
   return mode === "translate" || mode === "polish";
@@ -19,8 +19,9 @@ function isPopupTextMode(mode: PopupMode): mode is "translate" | "polish" {
 function App() {
   const [popupMode, setPopupMode] = useState<PopupMode>("none");
   const [sourceText, setSourceText] = useState<string | null>(null);
-  const access = useAccessibility(popupMode !== "none");
+  const access = useAccessibility(popupMode !== "none" && popupMode !== "hidden");
   const [openedFromHistory, setOpenedFromHistory] = useState(false);
+  const [settingsPage, setSettingsPage] = useState<"ai" | "general">("ai");
   const [openSettingsSignal, setOpenSettingsSignal] = useState(0);
   const [savedMonitorIndex, setSavedMonitorIndex] = useState<number | null>(null);
   const [popupPreferredHeight, setPopupPreferredHeight] = useState<number | null>(null);
@@ -53,23 +54,30 @@ function App() {
     });
   }, []);
 
-  const openSettingsFromMenu = useCallback(() => {
+  const openSettingsFromMenu = useCallback((page: "ai" | "general" = "ai") => {
+    setSettingsPage(page);
     setSourceText(null);
     setOpenedFromHistory(false);
     setPopupMode("history");
     setOpenSettingsSignal((prev) => prev + 1);
   }, []);
 
-  // Check for updates once at startup (non-blocking)
   useEffect(() => {
-    const timeoutId = setTimeout(() => {
-      void checkForUpdate().catch((err) => {
-        console.error("Failed to check for updates:", err);
-      });
-    }, 3000);
+    if (access.onboarding !== false) return;
+    void useUpdateStore.getState().initCurrentVersion();
+    const store = useSettingsStore.getState();
+    if (!store.settings && !store.isLoading) void store.fetchSettings();
+  }, [access.onboarding]);
 
-    return () => clearTimeout(timeoutId);
-  }, [checkForUpdate]);
+  // Check after setup, then keep a long-running menu bar session current.
+  useEffect(() => {
+    if (access.onboarding !== false) return;
+    const first = setTimeout(() => {
+      if (useUpdateStore.getState().phase === "idle") void checkForUpdate();
+    }, 3000);
+    const periodic = setInterval(() => void checkForUpdate(), 6 * 60 * 60 * 1000);
+    return () => { clearTimeout(first); clearInterval(periodic); };
+  }, [checkForUpdate, access.onboarding]);
 
   // Note: Keyboard shortcuts for monitor switching are handled in DrawerPanel.tsx
   // to avoid duplicate calls and to update the currentMonitor state
@@ -107,11 +115,14 @@ function App() {
   // Listen for show_history events (Cmd+Option+V or tray click)
   useEffect(() => {
     const unlisten = listen<ShowHistoryPayload>("show_history", () => {
+      setOpenSettingsSignal(0);
       setPopupMode("history");
       setSourceText(null);
     });
+    const unlistenHidden = listen("history_hidden", () => setPopupMode("hidden"));
     return () => {
       unlisten.then((fn) => fn());
+      unlistenHidden.then((fn) => fn());
     };
   }, []);
 
@@ -128,7 +139,7 @@ function App() {
   // Listen for manual update check events from menu
   useEffect(() => {
     const unlisten = listen("check_for_updates", () => {
-      openSettingsFromMenu();
+      openSettingsFromMenu("general");
       void checkForUpdate(true).catch((err) => {
         console.error("Failed to check updates from menu:", err);
       });
@@ -139,6 +150,8 @@ function App() {
   }, [checkForUpdate, openSettingsFromMenu]);
 
   useEffect(() => {
+    // Menu navigation owns the full-height window until the user leaves it.
+    if (popupMode !== "history") setOpenSettingsSignal(0);
     popupModeRef.current = popupMode;
   }, [popupMode]);
 
@@ -179,7 +192,7 @@ function App() {
         } catch (err) {
           console.error("Failed to set popup mode:", err);
         }
-      } else if (popupMode === "history") {
+      } else if (popupMode === "history" && !openSettingsSignal) {
         try {
           await invoke("set_drawer_mode", { mode: "expanded" });
         } catch (err) {
@@ -188,7 +201,7 @@ function App() {
       }
     };
     updateWindowMode();
-  }, [popupMode, markProgrammaticPopupResize]);
+  }, [popupMode, openSettingsSignal, markProgrammaticPopupResize]);
 
   // Apply adaptive popup height while auto-height is enabled.
   useEffect(() => {
@@ -282,7 +295,7 @@ function App() {
       setOpenedFromHistory(false);
       setPopupMode("history");
     } else {
-      setPopupMode("none");
+      setPopupMode("hidden");
       // Hide window instead of staying visible (stealth mode)
       await hideWindow();
     }
@@ -290,7 +303,7 @@ function App() {
 
   // Handle closing history panel
   const handleCloseHistory = useCallback(async () => {
-    setPopupMode("none");
+    setPopupMode("hidden");
     await hideWindow();
   }, [hideWindow]);
 
@@ -351,12 +364,14 @@ function App() {
   return (
     <div className="h-screen w-full overflow-hidden bg-transparent">
       <DrawerPanel
+        active={popupMode !== "hidden"}
         access={access}
         onClose={handleCloseHistory}
         isStealthMode={true}
         onTranslate={handleTranslateFromHistory}
         onPolish={handlePolishFromHistory}
         openSettingsSignal={openSettingsSignal}
+        settingsPage={settingsPage}
         savedMonitorIndex={savedMonitorIndex}
         onMonitorChange={setSavedMonitorIndex}
       />

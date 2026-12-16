@@ -48,6 +48,7 @@ const ICONS = {
       <rect x="9" y="3.5" width="6" height="4" rx="1.4" />
     </>
   ),
+  download: <path d="M12 3.5v11m-4.5-4.4 4.5 4.5 4.5-4.5M4 15v3.5a2 2 0 002 2h12a2 2 0 002-2V15" />,
   copy: (
     <>
       <rect x="8.5" y="8.5" width="11" height="11.5" rx="2.4" />

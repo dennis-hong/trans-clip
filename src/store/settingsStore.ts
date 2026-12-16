@@ -5,18 +5,14 @@ import type {
   ApiKeyStatus,
   SetApiKeyResponse,
   DeleteResponse,
-  AiProviderConfig,
-  AiModelProfile,
+  AiMethod,
+  ProviderKind,
   ChatGptStatus,
 } from "@/types";
 
-type ProviderConfigUpdate = Pick<AiProviderConfig, "id" | "endpointMode" | "baseUrl" | "enabled"> &
-  Partial<Pick<AiProviderConfig, "authScheme">>;
-
 interface SettingsStore {
   settings: UserSettings | null;
-  apiKeyStatus: ApiKeyStatus | null;
-  aiApiKeyStatus: Record<string, ApiKeyStatus>;
+  aiApiKeyStatus: Partial<Record<ProviderKind, ApiKeyStatus>>;
   chatgptStatus: ChatGptStatus | null;
   isChatgptLoginPending: boolean;
   chatgptError: string | null;
@@ -26,16 +22,10 @@ interface SettingsStore {
   // Actions
   fetchSettings: () => Promise<void>;
   updateSettings: (settings: Partial<UserSettings>) => Promise<boolean>;
-  updateAiProviderConfig: (config: ProviderConfigUpdate) => Promise<boolean>;
-  addAiModelProfile: (profile: { providerConfigId: string; displayName: string; modelId: string }) => Promise<boolean>;
-  updateAiModelProfile: (profile: Pick<AiModelProfile, "id" | "providerConfigId" | "displayName" | "modelId" | "supportsStreaming" | "maxOutputTokens">) => Promise<boolean>;
-  deleteAiModelProfile: (id: string) => Promise<boolean>;
-  fetchApiKeyStatus: () => Promise<void>;
-  setApiKey: (apiKey: string) => Promise<SetApiKeyResponse>;
-  deleteApiKey: () => Promise<boolean>;
-  fetchAiApiKeyStatus: (account: string) => Promise<void>;
-  setAiApiKey: (account: string, apiKey: string) => Promise<SetApiKeyResponse>;
-  deleteAiApiKey: (account: string) => Promise<boolean>;
+  setAiConnection: (method: AiMethod, modelProfileId: string) => Promise<boolean>;
+  fetchAiApiKeyStatus: (provider: ProviderKind) => Promise<void>;
+  setAiApiKey: (provider: ProviderKind, apiKey: string) => Promise<SetApiKeyResponse>;
+  deleteAiApiKey: (provider: ProviderKind) => Promise<boolean>;
   fetchChatgptStatus: () => Promise<void>;
   loginChatgpt: () => Promise<boolean>;
   cancelChatgptLogin: () => Promise<void>;
@@ -43,9 +33,10 @@ interface SettingsStore {
   clearError: () => void;
 }
 
+let loginAttempt = 0;
+
 export const useSettingsStore = create<SettingsStore>((set) => ({
   settings: null,
-  apiKeyStatus: null,
   aiApiKeyStatus: {},
   chatgptStatus: null,
   isChatgptLoginPending: false,
@@ -83,153 +74,27 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
     }
   },
 
-  updateAiProviderConfig: async (config) => {
+  setAiConnection: async (method, modelProfileId) => {
     set({ isLoading: true, error: null });
     try {
-      const settings = await invoke<UserSettings>("update_ai_provider_config", {
-        request: config,
+      const settings = await invoke<UserSettings>("set_ai_connection", {
+        request: { method, modelProfileId },
       });
       set({ settings, isLoading: false });
       return true;
     } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
+      set({ error: String(error), isLoading: false });
       return false;
     }
   },
 
-  addAiModelProfile: async (profile) => {
-    set({ isLoading: true, error: null });
-    try {
-      const settings = await invoke<UserSettings>("add_ai_model_profile", {
-        request: profile,
-      });
-      set({ settings, isLoading: false });
-      return true;
-    } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
-      return false;
-    }
-  },
-
-  updateAiModelProfile: async (profile) => {
-    set({ isLoading: true, error: null });
-    try {
-      const settings = await invoke<UserSettings>("update_ai_model_profile", {
-        request: profile,
-      });
-      set({ settings, isLoading: false });
-      return true;
-    } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
-      return false;
-    }
-  },
-
-  deleteAiModelProfile: async (id) => {
-    set({ isLoading: true, error: null });
-    try {
-      const settings = await invoke<UserSettings>("delete_ai_model_profile", { id });
-      set({ settings, isLoading: false });
-      return true;
-    } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
-      return false;
-    }
-  },
-
-  fetchApiKeyStatus: async () => {
-    try {
-      const status = await invoke<ApiKeyStatus>("get_api_key");
-      set({ apiKeyStatus: status });
-    } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  },
-
-  setApiKey: async (apiKey: string) => {
-    set({ isLoading: true, error: null });
-    try {
-      const response = await invoke<SetApiKeyResponse>("set_api_key", {
-        apiKey,
-      });
-
-      if (response.success) {
-        // Don't immediately re-fetch from keychain here; depending on macOS keychain state
-        // this can transiently fail and make the UI look like the key wasn't saved.
-        set({
-          apiKeyStatus: { exists: true, isValid: response.isValid },
-          isLoading: false,
-        });
-      } else {
-        set({
-          error: response.error?.message ?? "Failed to set API key",
-          isLoading: false,
-        });
-      }
-
-      return response;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      set({
-        error: message,
-        isLoading: false,
-      });
-      return {
-        success: false,
-        isValid: false,
-        error: { code: "KEYCHAIN_ERROR" as const, message },
-      };
-    }
-  },
-
-  deleteApiKey: async () => {
-    set({ isLoading: true, error: null });
-    try {
-      const response = await invoke<DeleteResponse>("delete_api_key");
-
-      if (response.success) {
-        set({
-          apiKeyStatus: { exists: false },
-          isLoading: false,
-        });
-        return true;
-      } else {
-        set({
-          error: response.error?.message ?? "Failed to delete API key",
-          isLoading: false,
-        });
-        return false;
-      }
-    } catch (error) {
-      set({
-        error: error instanceof Error ? error.message : String(error),
-        isLoading: false,
-      });
-      return false;
-    }
-  },
-
-  fetchAiApiKeyStatus: async (account: string) => {
+  fetchAiApiKeyStatus: async (provider: ProviderKind) => {
     try {
       const status = await invoke<ApiKeyStatus>("get_ai_api_key", {
-        request: { account },
+        request: { provider },
       });
       set((state) => ({
-        aiApiKeyStatus: { ...state.aiApiKeyStatus, [account]: status },
+        aiApiKeyStatus: { ...state.aiApiKeyStatus, [provider]: status },
       }));
     } catch (error) {
       set({
@@ -238,24 +103,24 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
     }
   },
 
-  setAiApiKey: async (account: string, apiKey: string) => {
+  setAiApiKey: async (provider: ProviderKind, apiKey: string) => {
     set({ isLoading: true, error: null });
     try {
       const response = await invoke<SetApiKeyResponse>("set_ai_api_key", {
-        request: { account },
+        request: { provider },
         apiKey,
       });
       if (response.success) {
         set((state) => ({
           aiApiKeyStatus: {
             ...state.aiApiKeyStatus,
-            [account]: { exists: true, isValid: response.isValid },
+            [provider]: { exists: true },
           },
           isLoading: false,
         }));
       } else {
         set({
-          error: response.error?.message ?? "Failed to set API key",
+          error: response.error?.message ?? "API 키를 저장하지 못했습니다.",
           isLoading: false,
         });
       }
@@ -265,30 +130,29 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
       set({ error: message, isLoading: false });
       return {
         success: false,
-        isValid: false,
         error: { code: "KEYCHAIN_ERROR" as const, message },
       };
     }
   },
 
-  deleteAiApiKey: async (account: string) => {
+  deleteAiApiKey: async (provider: ProviderKind) => {
     set({ isLoading: true, error: null });
     try {
       const response = await invoke<DeleteResponse>("delete_ai_api_key", {
-        request: { account },
+        request: { provider },
       });
       if (response.success) {
         set((state) => ({
           aiApiKeyStatus: {
             ...state.aiApiKeyStatus,
-            [account]: { exists: false },
+            [provider]: { exists: false },
           },
           isLoading: false,
         }));
         return true;
       }
       set({
-        error: response.error?.message ?? "Failed to delete API key",
+        error: response.error?.message ?? "API 키를 삭제하지 못했습니다.",
         isLoading: false,
       });
       return false;
@@ -304,20 +168,23 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
   fetchChatgptStatus: async () => {
     try {
       const chatgptStatus = await invoke<ChatGptStatus>("get_chatgpt_status");
-      set({ chatgptStatus });
+      set({ chatgptStatus, chatgptError: null });
     } catch (error) {
       set({ chatgptError: error instanceof Error ? error.message : String(error) });
     }
   },
 
   loginChatgpt: async () => {
+    const attempt = ++loginAttempt;
     set({ isChatgptLoginPending: true, chatgptError: null });
     try {
       // Resolves once the browser sign-in finishes (or fails / is cancelled).
       const chatgptStatus = await invoke<ChatGptStatus>("chatgpt_login");
+      if (attempt !== loginAttempt) return false;
       set({ chatgptStatus, isChatgptLoginPending: false });
-      return true;
+      return chatgptStatus.signedIn;
     } catch (error) {
+      if (attempt !== loginAttempt) return false;
       set({
         chatgptError: error instanceof Error ? error.message : String(error),
         isChatgptLoginPending: false,
@@ -327,8 +194,11 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
   },
 
   cancelChatgptLogin: async () => {
+    ++loginAttempt;
     try {
       await invoke("cancel_chatgpt_login");
+    } catch (error) {
+      set({ chatgptError: String(error) });
     } finally {
       set({ isChatgptLoginPending: false });
     }
@@ -338,7 +208,7 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
     set({ chatgptError: null });
     try {
       const chatgptStatus = await invoke<ChatGptStatus>("chatgpt_logout");
-      set({ chatgptStatus });
+      set({ chatgptStatus, chatgptError: null });
       return true;
     } catch (error) {
       set({ chatgptError: error instanceof Error ? error.message : String(error) });

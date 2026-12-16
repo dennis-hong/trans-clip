@@ -5,8 +5,11 @@ mod clipboard;
 mod commands;
 mod database;
 mod hotkey;
+mod image_clips;
 mod keychain;
+mod pasteboard;
 mod prompts;
+mod protected_clips;
 mod utils;
 
 use database::Database;
@@ -18,7 +21,9 @@ use tauri::{
 };
 
 pub struct AppState {
+    pub upgraded: bool,
     pub db: Database,
+    pub capture: tokio::sync::Mutex<image_clips::CaptureState>,
 }
 
 fn show_main_window_and_emit(app: &tauri::AppHandle, event_name: &str) {
@@ -118,7 +123,17 @@ pub fn run() {
             let app_handle = app.handle().clone();
 
             let db = initialize_database(&app_handle)?;
-            app.manage(AppState { db });
+            let mut capture = image_clips::CaptureState::default();
+            if tauri::async_runtime::block_on(db.protect_existing_clips()).is_err() {
+                capture.notice = Some("기존 API 키 기록을 암호화하지 못했습니다. 키체인을 확인하고 앱을 다시 시작하세요.");
+            }
+            let version = app.package_info().version.to_string();
+            let upgraded = tauri::async_runtime::block_on(db.record_launch(&version)).unwrap_or(false);
+            app.manage(AppState {
+                db,
+                upgraded,
+                capture: tokio::sync::Mutex::new(capture),
+            });
 
             // macOS app menu (top menu bar) - add manual update action.
             #[cfg(target_os = "macos")]
@@ -233,6 +248,7 @@ pub fn run() {
                             app.exit(0);
                         }
                         "show" => {
+                            commands::clipboard::save_frontmost_app();
                             show_main_window_and_emit(app, "show_history");
                         }
                         "settings" => {
@@ -259,6 +275,7 @@ pub fn run() {
                         } = event
                         {
                             let app = tray.app_handle();
+                            commands::clipboard::save_frontmost_app();
                             if let Some(window) = app.get_webview_window("main") {
                                 hotkey::show_window_at_position(&window);
                                 // Emit event to open history view
@@ -288,16 +305,11 @@ pub fn run() {
                         if settings.double_press_interval > 0 {
                             interval_ms = (settings.double_press_interval as u64).clamp(200, 1000);
                         }
-                    }
 
-                    // Only touch Keychain if a legacy SQLite key still exists.
-                    match db.get_api_key().await {
-                        Ok(Some(key)) if !key.is_empty() => {
-                            keychain::migrate_api_key_from_db(db).await;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            log::warn!("Failed to check legacy API key before migration: {}", e);
+                        if keychain::legacy_claude_allowed(&settings) {
+                            if let Some(key) = settings.api_key.filter(|key| !key.is_empty()) {
+                                keychain::migrate_api_key_from_db(db, &key).await;
+                            }
                         }
                     }
 
@@ -341,6 +353,14 @@ pub fn run() {
             commands::polish::polish,
             commands::polish::polish_stream,
             // Clipboard commands
+            commands::clipboard::get_image_settings,
+            commands::clipboard::set_image_capture,
+            commands::clipboard::clear_image_history,
+            commands::clipboard::get_clip_image,
+            commands::clipboard::copy_clip_image,
+            commands::image_export::save_clip_image,
+            commands::clipboard::copy_protected_clip,
+            commands::clipboard::take_capture_notice,
             commands::clipboard::get_clipboard_history,
             commands::clipboard::get_clipboard_item,
             commands::clipboard::delete_clipboard_item,
@@ -361,21 +381,19 @@ pub fn run() {
             // Settings commands
             commands::settings::get_settings,
             commands::settings::update_settings,
-            commands::settings::update_ai_provider_config,
-            commands::settings::add_ai_model_profile,
-            commands::settings::update_ai_model_profile,
-            commands::settings::delete_ai_model_profile,
-            commands::settings::get_api_key,
-            commands::settings::set_api_key,
-            commands::settings::delete_api_key,
+            commands::settings::set_ai_connection,
+            commands::settings::needs_onboarding,
+            commands::settings::complete_onboarding,
             commands::settings::get_chatgpt_status,
             commands::settings::chatgpt_login,
             commands::settings::cancel_chatgpt_login,
             commands::settings::chatgpt_logout,
+            commands::settings::open_api_key_page,
             commands::settings::get_ai_api_key,
             commands::settings::set_ai_api_key,
             commands::settings::delete_ai_api_key,
             // System commands
+            commands::system::was_upgraded,
             commands::system::check_accessibility_permission,
             commands::system::show_startup_window,
             commands::system::start_hotkey_monitor,
@@ -397,6 +415,7 @@ pub fn run() {
             commands::window::set_drawer_mode,
             commands::window::get_current_monitor_info,
             commands::window::save_window_width_for_monitor,
+            commands::window::reserve_update,
             commands::window::open_postit_editor,
         ]);
 

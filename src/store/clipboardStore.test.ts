@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { useClipboardStore } from "./clipboardStore";
-import type { ClipboardItem } from "@/types";
+import type { TextClip } from "@/types";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -9,8 +9,9 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 const invokeMock = vi.mocked(invoke);
 
-function makeItem(id: string, content: string): ClipboardItem {
+function makeItem(id: string, content: string): TextClip {
   return {
+    kind: "text",
     id,
     content,
     contentPreview: content,
@@ -134,7 +135,7 @@ describe("useClipboardStore", () => {
 
     const state = useClipboardStore.getState();
     expect(state.items.map((item) => item.id)).toEqual(["2"]);
-    expect(state.items[0]?.content).toBe("new-result");
+    expect(state.items[0]).toMatchObject({ content: "new-result" });
   });
 
   it("ignores a late refresh error after the query changes", async () => {
@@ -167,6 +168,20 @@ describe("useClipboardStore", () => {
     expect(useClipboardStore.getState()).toMatchObject({
       items: [item], error: "delete failed", historyError: null,
     });
+  });
+
+  it("preserves the image filter while paging, searching and refreshing", async () => {
+    const item = { kind: "image", id: "im", sourceApp: "Safari" };
+    invokeMock.mockResolvedValue({ items: [item], total: 2, hasMore: true });
+    const { fetchHistory, loadMoreHistory, refreshHistory } = useClipboardStore.getState();
+    await fetchHistory({ filter: "image" });
+    await fetchHistory({ searchQuery: "Safari" });
+    await loadMoreHistory();
+    expect(invokeMock).toHaveBeenLastCalledWith("get_clipboard_history",
+      { kind: "image", searchQuery: "Safari", offset: 1, limit: 50 });
+    await refreshHistory();
+    expect(invokeMock).toHaveBeenLastCalledWith("get_clipboard_history",
+      { kind: "image", searchQuery: "Safari", offset: 0, limit: 50 });
   });
 
   it("addItem deduplicates by content and moves latest to top", () => {

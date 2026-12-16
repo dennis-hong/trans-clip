@@ -813,9 +813,6 @@
     word-break: keep-all;
     overflow-wrap: anywhere;
   }
-  .settings-panel [data-api-key] {
-    scroll-margin-block: 36px;
-  }
   .form-group {
     overflow: hidden;
     border-radius: 12px;

@@ -63,7 +63,7 @@ export function HistoryItem({ item, onCopy, onDelete, onTogglePin }: HistoryItem
 
         {/* Content */}
         <div className="min-w-0 flex-1">
-          <p className="truncate text-body text-label">{item.contentPreview}</p>
+          <p className="truncate text-body text-label">{item.kind === "image" ? `이미지 · ${item.width} × ${item.height}` : item.contentPreview}</p>
           <div className="mt-1 flex items-center gap-2 text-caption text-label-3">
             <span>{formatTime(item.copiedAt)}</span>
             {item.sourceApp && (
@@ -72,7 +72,7 @@ export function HistoryItem({ item, onCopy, onDelete, onTogglePin }: HistoryItem
                 <span>{item.sourceApp}</span>
               </>
             )}
-            {item.metadata && (
+            {item.kind === "text" && item.metadata && (
               <>
                 <span className="text-label-4">•</span>
                 <span>{item.metadata.characterCount} chars</span>

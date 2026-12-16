@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { useSettingsStore } from "@/store";
@@ -26,7 +26,6 @@ const invokeMock = vi.mocked(invoke);
 function makeSettings(openaiAuthScheme: AuthScheme): UserSettings {
   return {
     maxHistoryCount: 50,
-    preferredModel: "gpt-6.1-sol",
     preferredModelProfileId: "openai:gpt-6.1-sol",
     autoDetectLanguage: true,
     doublePressInterval: 500,
@@ -35,14 +34,11 @@ function makeSettings(openaiAuthScheme: AuthScheme): UserSettings {
     popupPosition: "cursor",
     launchAtLogin: false,
     pasteDelayMs: 120,
-    anthropicBaseUrl: "https://api.anthropic.com/v1",
     aiProviderConfigs: [
       {
         id: "anthropic",
         displayName: "Anthropic",
         providerKind: "anthropic",
-        endpointMode: "public",
-        baseUrl: "https://api.anthropic.com/v1",
         authScheme: "x_api_key",
         enabled: true,
       },
@@ -50,11 +46,10 @@ function makeSettings(openaiAuthScheme: AuthScheme): UserSettings {
         id: "openai",
         displayName: "OpenAI",
         providerKind: "openai",
-        endpointMode: "public",
-        baseUrl: "https://api.openai.com/v1",
         authScheme: openaiAuthScheme,
         enabled: true,
       },
+      { id: "google", displayName: "Gemini", providerKind: "google", authScheme: "x_goog_api_key", enabled: true },
     ],
     aiModelProfiles: [
       {
@@ -71,25 +66,38 @@ function makeSettings(openaiAuthScheme: AuthScheme): UserSettings {
   };
 }
 
-function mockBackend(settings: UserSettings) {
-  invokeMock.mockImplementation((command) => {
+function mockBackend(settings: UserSettings, saved: string[] = [], signedIn = false) {
+  const template = settings.aiModelProfiles[0];
+  settings.aiModelProfiles.push(
+    { ...template, id: "openai:gpt-6-luna", displayName: "GPT-6 Luna" },
+    { ...template, id: "anthropic:claude-sonnet-5-5", providerConfigId: "anthropic", displayName: "Claude Sonnet 5.5" },
+    { ...template, id: "google:gemini-3.8-flash", providerConfigId: "google", displayName: "Gemini 3.8 Flash" }
+  );
+  invokeMock.mockImplementation(async (command, args) => {
+    const request = (args as { request?: { provider: string; modelProfileId: string; method: string } })?.request;
     switch (command) {
       case "get_settings":
-      case "update_ai_provider_config":
-        return Promise.resolve(settings);
+        return settings;
+      case "set_ai_connection":
+        return {
+          ...settings,
+          needsAiReconnect: false,
+          preferredModelProfileId: request?.modelProfileId,
+          aiProviderConfigs: settings.aiProviderConfigs.map((provider) => provider.id === "openai"
+            ? { ...provider, authScheme: request?.method === "chatgpt" ? "chatgpt_oauth" : "bearer" }
+            : provider),
+        };
       case "get_chatgpt_status":
-        return Promise.resolve({ signedIn: false, expired: false, email: null });
-      case "get_api_key":
+        return { signedIn, expired: false };
+      case "chatgpt_login":
+        return { signedIn: true, expired: false, email: "user@example.org" };
       case "get_ai_api_key":
-        return Promise.resolve({ exists: false });
-      default:
-        return Promise.resolve(undefined);
+        return { exists: saved.includes(request!.provider) };
+      case "set_ai_api_key":
+      case "delete_ai_api_key":
+        return { success: true };
     }
   });
-}
-
-async function openAdvanced() {
-  fireEvent.click(await screen.findByRole("button", { name: /고급 설정/ }));
 }
 
 describe("SettingsPanel", () => {
@@ -104,6 +112,42 @@ describe("SettingsPanel", () => {
     });
   });
 
+  it("requires confirmation to use an existing key after migrating from a retired connection", async () => {
+    mockBackend({ ...makeSettings("bearer"), needsAiReconnect: true }, ["openai"]);
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "API 키" }));
+    expect(screen.getByText(/기존 연결 지원이 종료/)).toBeVisible();
+    expect(screen.queryByLabelText("기본 모델")).toBeNull();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "set_ai_connection")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "기본으로 사용" }));
+    expect(await screen.findByLabelText("기본 모델")).toBeEnabled();
+    expect(screen.queryByText(/기존 연결 지원이 종료/)).toBeNull();
+  });
+
+  it("keeps stored images when switching capture off and requires confirmation to clear them", async () => {
+    mockBackend(makeSettings("bearer"));
+    const original = invokeMock.getMockImplementation()!;
+    let enabled = true;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "get_image_settings") return Promise.resolve({ enabled, count: 3, bytes: 1048576 });
+      if (cmd === "set_image_capture") enabled = false;
+      if (cmd === "get_clipboard_history") return Promise.resolve({ items: [], total: 0, hasMore: false });
+      return original(cmd, args);
+    });
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "클립보드" }));
+    const remove = await screen.findByRole("button", { name: "이미지 기록 삭제" });
+    fireEvent.click(screen.getByRole("switch", { name: "이미지 기록" }));
+    await waitFor(() => expect(remove).toBeEnabled());
+    expect(invokeMock).toHaveBeenCalledWith("set_image_capture", { enabled: false });
+    fireEvent.click(remove);
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("이미지 3개");
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clear_image_history")).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "모두 삭제" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("clear_image_history", { expectedCount: 3 }));
+  });
+
   it("uses the shared permission guide and reflects grants while settings stays open", async () => {
     mockBackend(makeSettings("bearer"));
     const access = {
@@ -112,6 +156,7 @@ describe("SettingsPanel", () => {
       dismiss: vi.fn(), open: vi.fn(), restart: vi.fn(),
     };
     const { rerender } = render(<SettingsPanel access={access} />);
+    fireEvent.click(await screen.findByRole("button", { name: "단축키 및 권한" }));
     fireEvent.click(await screen.findByRole("button", { name: "시스템 설정에서 허용" }));
     expect(access.open).toHaveBeenCalledOnce();
     expect(screen.getByText(access.paneName)).toBeInTheDocument();
@@ -126,106 +171,110 @@ describe("SettingsPanel", () => {
     const settings = makeSettings("bearer");
     const name = "LongModelName".repeat(12);
     settings.aiModelProfiles[0].displayName = name;
-    mockBackend(settings);
+    mockBackend(settings, ["openai"]);
     render(<SettingsPanel />);
     const model = await screen.findByRole("combobox", { name: "기본 모델" });
     expect(model.title).toContain(name);
-    expect(screen.getByRole("heading", { name: "서비스 연결 상태" })).toBeInTheDocument();
-    expect(screen.getAllByRole("slider")).toHaveLength(3);
+    fireEvent.change(model, { target: { value: "openai:gpt-6-luna" } });
+    await waitFor(() => expect(model).toHaveValue("openai:gpt-6-luna"));
+    expect(invokeMock).toHaveBeenCalledWith("set_ai_connection", {
+      request: { method: "apiKey", modelProfileId: "openai:gpt-6-luna" },
+    });
   });
 
-  it("opens at the first key, hides public URLs and restores focus and scroll on Escape", async () => {
-    mockBackend(makeSettings("bearer"));
-    const { container } = render(<SettingsPanel />);
-    const opener = await screen.findByRole("button", { name: /고급 설정/ });
-    const scroller = container.firstElementChild!;
-    scroller.scrollTop = 51;
-    fireEvent.click(opener);
-    const first = screen.getByLabelText("Anthropic API 키");
-    expect(first).toHaveFocus();
-    expect(screen.queryByLabelText(/엔드포인트 URL/)).toBeNull();
-    scroller.scrollTop = 510;
-    fireEvent.keyDown(first, { key: "Escape" });
-    expect(opener).toHaveFocus();
-    expect(opener).toHaveAttribute("aria-expanded", "false");
-    expect(scroller.scrollTop).toBe(51);
-    expect(screen.queryByLabelText("Anthropic API 키")).toBeNull();
-  });
-
-  it("links a missing key to its service and returns to the same button on collapse", async () => {
-    mockBackend(makeSettings("bearer"));
-    render(<SettingsPanel />);
-    const opener = await screen.findByRole("button", { name: "OpenAI API 키 설정" });
-    fireEvent.click(opener);
-    expect(screen.getByLabelText("OpenAI API 키")).toHaveFocus();
-    fireEvent.click(screen.getByRole("button", { name: "접기" }));
-    expect(opener).toHaveFocus();
-  });
-
-  it("shows an editable URL only for Gateway and links to the shared key", async () => {
+  it("only offers the two supported methods and makes ChatGPT the default after sign-in", async () => {
     const settings = makeSettings("bearer");
-    settings.aiProviderConfigs[1].endpointMode = "custom";
+    settings.preferredModelProfileId = "anthropic:claude-sonnet-5-5";
     mockBackend(settings);
     render(<SettingsPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: "OpenAI API 키 설정" }));
-    expect(screen.getByLabelText("Gateway 공통 API 키")).toHaveFocus();
-    expect(screen.getByLabelText("OpenAI 엔드포인트 URL")).toBeEnabled();
-    expect(screen.queryByLabelText("Anthropic 엔드포인트 URL")).toBeNull();
+    const choices = within(await screen.findByRole("group", { name: "AI 연결 방식" }));
+    expect(choices.getAllByRole("button")).toHaveLength(2);
+    expect(choices.getByRole("button", { name: "Sign in with ChatGPT" })).toHaveAttribute("aria-pressed", "true");
+    expect(choices.getByRole("button", { name: "API 키" })).toBeInTheDocument();
+    expect(screen.queryByText(/Gateway|엔드포인트|고급 설정/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "ChatGPT로 로그인" }));
+    expect(await screen.findByText("사용 중")).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("set_ai_connection", {
+      request: { method: "chatgpt", modelProfileId: "openai:gpt-6.1-sol" },
+    });
   });
 
-  it("offers ChatGPT sign-in for OpenAI only", async () => {
+  it("cancels browser login on navigation and ignores a late result", async () => {
     mockBackend(makeSettings("bearer"));
+    const original = invokeMock.getMockImplementation()!;
+    let finish: (value: unknown) => void = () => {};
+    invokeMock.mockImplementation((cmd, args) => cmd === "chatgpt_login"
+      ? new Promise((resolve) => { finish = resolve; })
+      : original(cmd, args));
     render(<SettingsPanel />);
-    await openAdvanced();
-
-    const openai = screen.getByRole("group", { name: "OpenAI 연결 방식" });
-    expect(within(openai).getByRole("button", { name: "ChatGPT" })).toBeInTheDocument();
-    const anthropic = screen.getByRole("group", { name: "Anthropic 연결 방식" });
-    expect(within(anthropic).queryByRole("button", { name: "ChatGPT" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "ChatGPT로 로그인" }));
+    expect(screen.getByRole("button", { name: "API 키" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "일반" }));
+    expect(invokeMock).toHaveBeenCalledWith("cancel_chatgpt_login");
+    await act(async () => { finish({ signedIn: true }); });
+    expect(invokeMock).not.toHaveBeenCalledWith("set_ai_connection", expect.anything());
   });
 
-  it("switches OpenAI to ChatGPT sign-in", async () => {
-    mockBackend(makeSettings("bearer"));
+  it("switches between a saved OpenAI key and ChatGPT only on explicit selection", async () => {
+    mockBackend(makeSettings("chatgpt_oauth"), ["openai"], true);
     render(<SettingsPanel />);
-    await openAdvanced();
-
-    const openai = screen.getByRole("group", { name: "OpenAI 연결 방식" });
-    fireEvent.click(within(openai).getByRole("button", { name: "ChatGPT" }));
-
-    await waitFor(() =>
-      expect(invokeMock).toHaveBeenCalledWith("update_ai_provider_config", {
-        request: {
-          id: "openai",
-          endpointMode: "public",
-          baseUrl: "https://api.openai.com/v1",
-          enabled: true,
-          authScheme: "chatgpt_oauth",
-        },
-      })
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "API 키" }));
+    expect(invokeMock).not.toHaveBeenCalledWith("set_ai_connection", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "기본으로 사용" }));
+    expect(await screen.findByText("사용 중")).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("set_ai_connection", {
+      request: { method: "apiKey", modelProfileId: "openai:gpt-6.1-sol" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with ChatGPT" }));
+    fireEvent.click(screen.getByRole("button", { name: "기본으로 사용" }));
+    expect(await screen.findByText("사용 중")).toBeInTheDocument();
+    expect(invokeMock).not.toHaveBeenCalledWith("chatgpt_login");
+    expect(invokeMock).not.toHaveBeenCalledWith("chatgpt_logout");
   });
 
-  it("shows the sign-in button instead of an API key field in ChatGPT mode", async () => {
+  it.each([
+    ["OpenAI", "openai", "openai:gpt-6.1-sol"],
+    ["Claude", "anthropic", "anthropic:claude-sonnet-5-5"],
+    ["Gemini", "google", "google:gemini-3.8-flash"],
+  ])("saves and deletes only the %s key and applies a matching default", async (name, provider, modelProfileId) => {
     mockBackend(makeSettings("chatgpt_oauth"));
     render(<SettingsPanel />);
-    await openAdvanced();
+    fireEvent.click(await screen.findByRole("button", { name: "API 키" }));
+    const choices = within(screen.getByRole("group", { name: "API 키 서비스" }));
+    expect(choices.getAllByRole("button")).toHaveLength(3);
+    fireEvent.click(choices.getByRole("button", { name }));
+    const field = screen.getByLabelText(name + " API 키");
+    expect(field).toHaveAttribute("type", "password");
+    fireEvent.change(field, { target: { value: "   example-key-12345 " } });
+    fireEvent.click(screen.getByRole("button", { name: "저장하고 사용" }));
+    expect(await screen.findByText("사용 중")).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("set_ai_api_key", {
+      request: { provider }, apiKey: "example-key-12345",
+    });
+    expect(invokeMock).toHaveBeenCalledWith("set_ai_connection", {
+      request: { method: "apiKey", modelProfileId },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "삭제" }));
+    expect(invokeMock).not.toHaveBeenCalledWith("delete_ai_api_key", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "키 삭제" }));
+    expect(await screen.findByLabelText(name + " API 키")).toHaveValue("");
+    expect(invokeMock).toHaveBeenCalledWith("delete_ai_api_key", { request: { provider } });
+  });
 
-    expect(screen.getByRole("button", { name: "ChatGPT로 로그인" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("OpenAI 엔드포인트 URL")).toBeNull();
-    const openai = screen.getByRole("group", { name: "OpenAI 연결 방식" });
-    expect(within(openai).getByRole("button", { name: "ChatGPT" })).toHaveAttribute(
-      "aria-pressed",
-      "true"
-    );
-
-    fireEvent.click(within(openai).getByRole("button", { name: "Public" }));
-    await waitFor(() =>
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_ai_provider_config",
-        expect.objectContaining({
-          request: expect.objectContaining({ authScheme: "bearer", endpointMode: "public" }),
-        })
-      )
-    );
+  it("keeps failed saves inactive and drops unsaved input when switching provider", async () => {
+    mockBackend(makeSettings("bearer"));
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => cmd === "set_ai_api_key"
+      ? Promise.resolve({ success: false, error: { message: "잘못된 키" } })
+      : original(cmd, args));
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "API 키" }));
+    fireEvent.change(screen.getByLabelText("OpenAI API 키"), { target: { value: "short" } });
+    fireEvent.click(screen.getByRole("button", { name: "저장하고 사용" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("잘못된 키");
+    expect(invokeMock).not.toHaveBeenCalledWith("set_ai_connection", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "Claude" }));
+    expect(screen.getByLabelText("Claude API 키")).toHaveValue("");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

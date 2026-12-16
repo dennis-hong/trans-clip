@@ -1,238 +1,29 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { UpdatePanel } from "./UpdatePanel";
 import type { AccessibilityControls } from "@/hooks/useAccessibility";
 import { useSettingsStore, useUpdateStore } from "@/store";
-import { ApiKeyInput } from "./ApiKeyInput";
-import { ChatGptLogin } from "./ChatGptLogin";
-import { Badge, Button, Icon, Segmented, Select, Slider, Spinner, Switch } from "@/components/common";
-import {
-  CUSTOM_ENDPOINT_API_KEY_ACCOUNT,
-  DEFAULT_MODEL_PROFILE_ID,
-  PROVIDER_DEFAULT_AUTH_SCHEMES,
-  PROVIDER_DEFAULT_ENDPOINTS,
-  formatModelProfileOption,
-  providerLabel,
-  usesChatGptLogin,
-} from "@/types";
-import type {
-  AiModelProfile,
-  AiProviderConfig,
-  EndpointMode,
-  ProviderKind,
-} from "@/types";
+import { ClipboardList, Keyboard, SlidersHorizontal, Sparkles } from "lucide-react";
+import { AiConnection } from "./AiConnection";
+import { useImageSettings } from "@/hooks/useImageSettings";
+import { Badge, Button, Icon, Modal, Slider, Spinner, Switch } from "@/components/common";
 
-/** How a provider connects: its endpoint mode, or OpenAI's ChatGPT sign-in. */
-type ProviderConnection = EndpointMode | "chatgpt";
+const categories = [
+  { id: "ai", name: "AI 연결", icon: Sparkles, hint: "번역과 글 다듬기에 사용할 계정 또는 API 키를 선택하세요." },
+  { id: "clipboard", name: "클립보드", icon: ClipboardList, hint: "복사한 기록을 보관하고 붙여넣는 방식을 설정합니다." },
+  { id: "access", name: "단축키 및 권한", icon: Keyboard, hint: "다른 앱에서 단축키와 자동 붙여넣기를 사용하려면 접근성을 허용하세요." },
+  { id: "general", name: "일반", icon: SlidersHorizontal, hint: "앱 시작과 업데이트를 관리합니다." },
+] as const;
 
-function providerConnection(provider: AiProviderConfig): ProviderConnection {
-  return usesChatGptLogin(provider) ? "chatgpt" : provider.endpointMode;
-}
-
-function providerKeyAccount(provider: AiProviderConfig) {
-  return provider.endpointMode === "custom"
-    ? CUSTOM_ENDPOINT_API_KEY_ACCOUNT
-    : `provider:${provider.id}`;
-}
-
-export function SettingsPanel({ access }: { access?: AccessibilityControls }) {
-  const {
-    settings,
-    fetchSettings,
-    updateSettings,
-    updateAiProviderConfig,
-    addAiModelProfile,
-    updateAiModelProfile,
-    deleteAiModelProfile,
-    fetchApiKeyStatus,
-    fetchAiApiKeyStatus,
-    isLoading,
-    error,
-    aiApiKeyStatus,
-    chatgptStatus,
-    fetchChatgptStatus,
-  } = useSettingsStore();
-  const {
-    currentVersion,
-    latestVersion,
-    hasUpdate,
-    isChecking: isCheckingUpdate,
-    isDownloading,
-    progress,
-    error: updateError,
-    initCurrentVersion,
-    checkForUpdate,
-    installUpdate,
-    dismissUpdate,
-    clearError: clearUpdateError,
-  } = useUpdateStore();
-
-  const [providerBaseUrls, setProviderBaseUrls] = useState<Record<string, string>>({});
-  const [newModelProviderId, setNewModelProviderId] = useState("");
-  const [newModelDisplayName, setNewModelDisplayName] = useState("");
-  const [newModelId, setNewModelId] = useState("");
-  const [editingModelId, setEditingModelId] = useState<string | null>(null);
-  const [editModelProviderId, setEditModelProviderId] = useState("");
-  const [editModelDisplayName, setEditModelDisplayName] = useState("");
-  const [editModelId, setEditModelId] = useState("");
-  const [advanced, setAdvanced] = useState<{ account?: string } | null>(null);
-  const scroller = useRef<HTMLDivElement>(null);
-  const advancedPanel = useRef<HTMLDivElement>(null);
-  const keyGroup = useRef<HTMLDivElement>(null);
-  const advancedToggle = useRef<HTMLButtonElement>(null);
-  const returnTo = useRef<{ opener: HTMLButtonElement; top: number } | null>(null);
-
-  const openAdvanced = (opener: HTMLButtonElement, account?: string) => {
-    returnTo.current = { opener, top: scroller.current?.scrollTop ?? 0 };
-    setAdvanced({ account });
-  };
-
-  useLayoutEffect(() => {
-    if (!advanced) {
-      const saved = returnTo.current;
-      if (saved && scroller.current) {
-        scroller.current.scrollTop = saved.top;
-        const opener = saved.opener.isConnected ? saved.opener : advancedToggle.current;
-        opener?.focus({ preventScroll: true });
-        returnTo.current = null;
-      }
-      return;
-    }
-
-    const panel = advancedPanel.current;
-    if (!panel) return;
-    panel.scrollIntoView?.({ block: "start" });
-    const group = keyGroup.current ?? panel;
-    const control = group.querySelector<HTMLInputElement>("[data-api-key]")
-      ?? group.querySelector<HTMLElement>("input[type='url'], button[aria-pressed='true']");
-    control?.focus({ preventScroll: true });
-    control?.scrollIntoView?.({ block: "nearest" });
-  }, [advanced]);
-
+export function SettingsPanel({ access, initialPage = "ai" }: { access?: AccessibilityControls; initialPage?: "ai" | "general" }) {
+  const [page, setPage] = useState<(typeof categories)[number]["id"]>(initialPage);
+  const category = categories.find((item) => item.id === page)!;
+  const { settings, fetchSettings, updateSettings, error, isLoading } = useSettingsStore();
+  const initCurrentVersion = useUpdateStore((s) => s.initCurrentVersion);
   useEffect(() => {
-    fetchSettings();
-    fetchApiKeyStatus();
-    void fetchChatgptStatus();
+    void fetchSettings();
     void initCurrentVersion();
-  }, [fetchSettings, fetchApiKeyStatus, fetchChatgptStatus, initCurrentVersion]);
-
-  useEffect(() => {
-    if (!settings) {
-      return;
-    }
-    setProviderBaseUrls(Object.fromEntries(
-      settings.aiProviderConfigs.map((provider) => [provider.id, provider.baseUrl])
-    ));
-    if (!newModelProviderId && settings.aiProviderConfigs[0]) {
-      setNewModelProviderId(settings.aiProviderConfigs[0].id);
-    }
-    for (const provider of settings.aiProviderConfigs) {
-      void fetchAiApiKeyStatus(providerKeyAccount(provider));
-    }
-  }, [fetchAiApiKeyStatus, newModelProviderId, settings]);
-
-  const handleModelChange = (modelProfileId: string) => {
-    updateSettings({ preferredModelProfileId: modelProfileId });
-  };
-
-  const handleProviderBaseUrlSave = (providerId: string) => {
-    const provider = settings?.aiProviderConfigs.find((item) => item.id === providerId);
-    if (!provider) {
-      return;
-    }
-    const nextBaseUrl = (providerBaseUrls[providerId] ?? "").trim();
-    if (nextBaseUrl === provider.baseUrl) {
-      return;
-    }
-    updateAiProviderConfig({
-      id: provider.id,
-      endpointMode: provider.endpointMode,
-      baseUrl: nextBaseUrl,
-      enabled: provider.enabled,
-    });
-  };
-
-  const handleProviderConnectionChange = (providerId: string, connection: ProviderConnection) => {
-    const provider = settings?.aiProviderConfigs.find((item) => item.id === providerId);
-    if (!provider) {
-      return;
-    }
-    const endpointMode: EndpointMode = connection === "custom" ? "custom" : "public";
-    const baseUrl = endpointMode === "public"
-      ? PROVIDER_DEFAULT_ENDPOINTS[provider.providerKind]
-      : providerBaseUrls[providerId] || provider.baseUrl;
-    setProviderBaseUrls((current) => ({ ...current, [providerId]: baseUrl }));
-    updateAiProviderConfig({
-      id: provider.id,
-      endpointMode,
-      baseUrl,
-      enabled: provider.enabled,
-      authScheme: connection === "chatgpt"
-        ? "chatgpt_oauth"
-        : PROVIDER_DEFAULT_AUTH_SCHEMES[provider.providerKind],
-    });
-  };
-
-  const handleProviderBaseUrlReset = (providerId: string, providerKind: ProviderKind) => {
-    const provider = settings?.aiProviderConfigs.find((item) => item.id === providerId);
-    if (!provider) {
-      return;
-    }
-    const baseUrl = PROVIDER_DEFAULT_ENDPOINTS[providerKind];
-    setProviderBaseUrls((current) => ({ ...current, [providerId]: baseUrl }));
-    updateAiProviderConfig({
-      id: provider.id,
-      endpointMode: "public",
-      baseUrl,
-      enabled: provider.enabled,
-    });
-  };
-
-  const handleAddModelProfile = async () => {
-    if (!newModelProviderId || !newModelDisplayName.trim() || !newModelId.trim()) {
-      return;
-    }
-    const success = await addAiModelProfile({
-      providerConfigId: newModelProviderId,
-      displayName: newModelDisplayName.trim(),
-      modelId: newModelId.trim(),
-    });
-    if (success) {
-      setNewModelDisplayName("");
-      setNewModelId("");
-    }
-  };
-
-  const beginEditModelProfile = (model: AiModelProfile) => {
-    setEditingModelId(model.id);
-    setEditModelProviderId(model.providerConfigId);
-    setEditModelDisplayName(model.displayName);
-    setEditModelId(model.modelId);
-  };
-
-  const cancelEditModelProfile = () => {
-    setEditingModelId(null);
-    setEditModelProviderId("");
-    setEditModelDisplayName("");
-    setEditModelId("");
-  };
-
-  const handleUpdateModelProfile = async (model: AiModelProfile) => {
-    if (!editModelProviderId || !editModelDisplayName.trim() || !editModelId.trim()) {
-      return;
-    }
-    const success = await updateAiModelProfile({
-      id: model.id,
-      providerConfigId: editModelProviderId,
-      displayName: editModelDisplayName.trim(),
-      modelId: editModelId.trim(),
-      supportsStreaming: model.supportsStreaming,
-      maxOutputTokens: model.maxOutputTokens,
-    });
-    if (success) {
-      cancelEditModelProfile();
-    }
-  };
+  }, [fetchSettings, initCurrentVersion]);
 
   const handleMaxHistoryChange = (value: number) => {
     updateSettings({ maxHistoryCount: value });
@@ -250,203 +41,44 @@ export function SettingsPanel({ access }: { access?: AccessibilityControls }) {
     updateSettings({ pasteDelayMs: value });
   };
 
-  const handleCheckForUpdate = async () => {
-    clearUpdateError();
-    await checkForUpdate(true);
-  };
-
-  const handleInstallUpdate = async () => {
-    clearUpdateError();
-    const installed = await installUpdate();
-
-    if (!installed) {
-      return;
-    }
-
-    try {
-      await relaunch();
-    } catch (err) {
-      console.error("Failed to relaunch after update:", err);
-    }
-  };
-
-  if (!settings) {
-    return (
-      <div className="flex h-full items-center justify-center text-label-3">
-        <Spinner size={20} />
-      </div>
-    );
-  }
-
-  const preferredModelId = settings.preferredModelProfileId ?? DEFAULT_MODEL_PROFILE_ID;
-  const preferredModel = settings.aiModelProfiles.find((model) => model.id === preferredModelId);
-  const preferredProvider = preferredModel
-    ? settings.aiProviderConfigs.find((provider) => provider.id === preferredModel.providerConfigId)
-    : undefined;
-  const activeGatewayProviders = settings.aiProviderConfigs.filter(
-    (provider) => provider.endpointMode === "custom"
-  );
-  const customKeyReady = aiApiKeyStatus[CUSTOM_ENDPOINT_API_KEY_ACCOUNT]?.exists ?? false;
-  let preferredConnectionLabel = "선택 필요";
-  if (preferredProvider) {
-    preferredConnectionLabel = {
-      chatgpt: "ChatGPT 로그인",
-      custom: "Gateway",
-      public: "Public API",
-    }[providerConnection(preferredProvider)];
-  }
-
   return (
-    <div
-      ref={scroller}
-      className="settings-panel scroll-fade-y h-full overflow-y-auto px-5 pb-6 pt-4"
-      onKeyDown={(event) => {
-        if (advanced && event.key === "Escape" && !event.nativeEvent.isComposing) {
-          event.preventDefault();
-          event.stopPropagation();
-          setAdvanced(null);
-        }
-      }}
-    >
-      <div className="mx-auto grid max-w-[1120px] grid-cols-1 items-start gap-x-6 gap-y-5 md:grid-cols-2">
-        {/* Column 1 — AI */}
-        <div className="min-w-0 space-y-5">
-          <SettingsSection title="AI 모델">
-            <SettingsRow wideControl title="기본 모델" description="번역과 글 다듬기에 사용합니다.">
-              <Select
-                aria-label="기본 모델"
-                block
-                title={preferredModel && formatModelProfileOption(
-                  preferredModel, settings.aiProviderConfigs, preferredModelId
-                )}
-                value={preferredModelId}
-                onChange={(e) => handleModelChange(e.target.value)}
-                disabled={isLoading}
-              >
-                {settings.aiModelProfiles.map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {formatModelProfileOption(
-                      model,
-                      settings.aiProviderConfigs,
-                      preferredModelId
-                    )}
-                  </option>
-                ))}
-              </Select>
-            </SettingsRow>
-
-            <SettingsRow title="제공사">
-              <span className="text-body text-label-2">
-                {preferredProvider ? providerLabel(preferredProvider.providerKind) : "선택 필요"}
-              </span>
-            </SettingsRow>
-
-            <SettingsRow title="연결">
-              <Badge tone={preferredProvider?.endpointMode === "custom" ? "accent" : undefined}>
-                {preferredConnectionLabel}
-              </Badge>
-            </SettingsRow>
-
-            <button
-              type="button"
-              ref={advancedToggle}
-              onClick={(event) => advanced ? setAdvanced(null) : openAdvanced(event.currentTarget)}
-              aria-expanded={advanced !== null}
-              className="form-row w-full text-left transition-colors hover:bg-fill"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="text-body text-label">고급 설정</div>
-                <p className="mt-0.5 text-caption text-label-2">
-                  연결 방식과 API 키, 모델 목록을 관리합니다.
-                </p>
-              </div>
-              <Icon
-                name="chevron-down"
-                size={15}
-                strokeWidth={2}
-                className={`shrink-0 text-label-3 transition-transform duration-200 ${
-                  advanced ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-          </SettingsSection>
-
-          <SettingsSection
-            title="서비스 연결 상태"
-            footer={
-              <>
-                {activeGatewayProviders.length > 0 && (
-                  <span className={customKeyReady ? "" : "text-orange-fg"}>
-                    {customKeyReady
-                      ? "Gateway 공통 API 키가 설정되어 있습니다."
-                      : "Gateway 사용 시 공통 API 키를 저장해야 합니다."}
-                  </span>
-                )}
-                {error && <span className="block text-red-fg">{error}</span>}
-              </>
-            }
+    <div className="settings-panel mx-auto flex h-full w-full max-w-[920px] flex-col gap-3 px-5 py-4 sm:flex-row sm:gap-6 sm:py-5">
+      <nav aria-label="설정 메뉴" className="flex shrink-0 gap-1 overflow-auto sm:w-[178px] sm:flex-col sm:border-r sm:border-separator sm:pr-4">
+        {categories.map(({ id, name, icon: Icon }) => (
+          <button
+            type="button"
+            key={id}
+            aria-current={id === page ? "page" : undefined}
+            className={`flex shrink-0 items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-body transition-colors sm:px-3 sm:py-2.5 ${id === page
+              ? "bg-accent/10 font-semibold text-accent-fg"
+              : "text-label hover:bg-fill"}`}
+            onClick={() => setPage(id)}
           >
-            {settings.aiProviderConfigs.map((provider) => {
-              if (usesChatGptLogin(provider)) {
-                const signedIn = chatgptStatus?.signedIn ?? false;
-                return (
-                  <SettingsRow
-                    key={provider.id}
-                    title={providerLabel(provider.providerKind)}
-                    description={chatgptStatus?.email ?? "ChatGPT 계정"}
-                  >
-                    <Badge tone="accent">ChatGPT</Badge>
-                    <Badge tone={signedIn ? "green" : "orange"} icon={signedIn ? "check" : undefined}>
-                      {signedIn ? "로그인됨" : "로그인 필요"}
-                    </Badge>
-                  </SettingsRow>
-                );
-              }
-              const account = providerKeyAccount(provider);
-              const hasKey = aiApiKeyStatus[account]?.exists ?? false;
-              return (
-                <SettingsRow
-                  key={provider.id}
-                  title={providerLabel(provider.providerKind)}
-                  description={provider.endpointMode === "custom" ? provider.baseUrl : "Public endpoint"}
-                >
-                  <Badge tone={provider.endpointMode === "custom" ? "accent" : undefined}>
-                    {provider.endpointMode === "custom" ? "Gateway" : "Public"}
-                  </Badge>
-                  {hasKey ? (
-                    <Badge tone="green" icon="check">Key 저장됨</Badge>
-                  ) : (
-                    <button
-                      type="button"
-                      aria-label={`${providerLabel(provider.providerKind)} API 키 설정`}
-                      className="rounded-full hover:brightness-90"
-                      onClick={(event) => openAdvanced(event.currentTarget, account)}
-                    >
-                      <Badge tone="orange">Key 필요</Badge>
-                    </button>
-                  )}
-                </SettingsRow>
-              );
-            })}
-          </SettingsSection>
-        </div>
-
-        {/* Column 2 — Usage */}
-        <div className="min-w-0 space-y-5">
-          <SettingsSection title="사용 환경">
+            <Icon size={17} className="hidden sm:block" />
+            {name}
+            {id === "access" && access && (!access.granted || access.restartRequired) && (
+              <span className="ml-auto h-1.5 w-1.5 rounded-full bg-orange" title="권한 확인 필요" />
+            )}
+          </button>
+        ))}
+      </nav>
+      <div key={page} className="min-w-0 flex-1 space-y-4 overflow-y-auto px-1 pb-4">
+        <header className={page === "general" ? "[@media(max-height:360px)]:hidden" : ""}>
+          <h2 className="text-[18px] font-semibold tracking-tight">{category.name}</h2>
+          <p className="mt-1 text-sub text-label-2">{category.hint}</p>
+        </header>
+        {error && (!settings || page !== "ai") && (
+          <div role="alert" className="flex items-center gap-2 text-sub text-red-fg">
+            {error}
+            {!settings && <Button size="sm" onClick={fetchSettings}>다시 시도</Button>}
+          </div>
+        )}
+        {!settings && isLoading && <Spinner size={20} />}
+        {settings && page === "ai" && <AiConnection settings={settings} />}
+        {settings && page === "clipboard" && (
+          <div className="form-group">
             <SliderRow
-              title="단축키 감지"
-              valueLabel={`${settings.doublePressInterval}ms`}
-              description="더블 프레스 입력으로 번역을 시작하는 시간 간격입니다."
-              min={200}
-              max={1000}
-              step={50}
-              value={settings.doublePressInterval}
-              onChange={handleDoublePressIntervalChange}
-              disabled={isLoading}
-            />
-            <SliderRow
-              title="클립보드 저장"
+              title="기록 보관 개수"
               valueLabel={`${settings.maxHistoryCount}개`}
               description="최근 복사 기록을 보관할 최대 개수입니다."
               min={10}
@@ -456,8 +88,12 @@ export function SettingsPanel({ access }: { access?: AccessibilityControls }) {
               onChange={handleMaxHistoryChange}
               disabled={isLoading}
             />
+            <ImageSettingsRow />
+            <SettingsRow title="API 키 기록" description="인식한 API 키는 이 Mac에서 암호화해 보관합니다. 복사하거나 붙여넣을 때만 원문을 사용합니다.">
+              <Badge icon="check" tone="green">자동 보호</Badge>
+            </SettingsRow>
             <SliderRow
-              title="붙여넣기 딜레이"
+              title="붙여넣기 지연 시간"
               valueLabel={`${settings.pasteDelayMs}ms`}
               description="붙여넣기 실패가 있을 때만 값을 조금 높여보세요."
               min={50}
@@ -467,357 +103,80 @@ export function SettingsPanel({ access }: { access?: AccessibilityControls }) {
               onChange={handlePasteDelayChange}
               disabled={isLoading}
             />
-
-            <SettingsRow
-              title="로그인 시 시작"
-              description="macOS 로그인 후 TransClip을 자동으로 실행합니다."
-            >
-              <Switch
-                checked={settings.launchAtLogin}
-                onChange={handleLaunchAtLoginChange}
-                disabled={isLoading}
-                label="로그인 시 시작"
-              />
-            </SettingsRow>
-
-            {access && (
-              <SettingsRow
-                title={access.paneName}
-                description={access.restartRequired
-                  ? "권한이 허용됐지만 단축키를 시작하지 못했습니다."
-                  : "단축키 감지와 자동 붙여넣기에 필요합니다."}
-              >
-                {access.granted ? (
-                  <Badge tone="green" icon="check">허용됨</Badge>
-                ) : (
-                  <Badge tone="orange">{access.granted === false ? "필요" : "확인 필요"}</Badge>
-                )}
-                {access.restartRequired ? (
-                  <Button size="sm" variant="primary" onClick={access.restart}>TransClip 재시작</Button>
-                ) : access.granted === false ? (
-                  <Button size="sm" variant="primary" loading={access.opening} onClick={access.open}>
-                    시스템 설정에서 허용
-                  </Button>
-                ) : (
-                  <Button size="sm" onClick={access.refresh}>새로고침</Button>
-                )}
-              </SettingsRow>
-            )}
-          </SettingsSection>
-
-          <SettingsSection title="정보">
-            <SettingsRow
-              title={
-                <span className="flex flex-wrap items-center gap-2">
-                  <span>TransClip v{currentVersion ?? "..."}</span>
-                  {hasUpdate && latestVersion && <Badge tone="green">새 버전 v{latestVersion}</Badge>}
-                </span>
-              }
-            >
-              <Button
-                size="sm"
-                onClick={handleCheckForUpdate}
-                disabled={isCheckingUpdate || isDownloading}
-              >
-                {isCheckingUpdate ? "확인 중..." : "업데이트 확인"}
-              </Button>
-
-              {hasUpdate && (
-                <>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={handleInstallUpdate}
-                    disabled={isDownloading}
-                  >
-                    {isDownloading ? `다운로드 중... ${progress}%` : "업데이트"}
-                  </Button>
-                  <Button size="sm" variant="plain" onClick={dismissUpdate} disabled={isDownloading}>
-                    나중에
-                  </Button>
-                </>
-              )}
-            </SettingsRow>
-
-            {isDownloading && (
-              <div className="form-row flex-col items-stretch gap-1.5">
-                <div
-                  className="h-1.5 overflow-hidden rounded-full bg-fill-2"
-                  role="progressbar"
-                  aria-label="업데이트 다운로드 진행률"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={progress}
-                  aria-valuetext={`${progress}%`}
-                >
-                  <div
-                    className="h-full rounded-full bg-accent transition-all"
-                    style={{ width: `${progress}%` }}
-                  />
-                </div>
-                <p className="text-caption text-label-3">업데이트 다운로드 중 ({progress}%)</p>
-              </div>
-            )}
-
-            {updateError && (
-              <div className="form-row">
-                <p className="text-caption text-red-fg">업데이트 오류: {updateError}</p>
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="form-row w-full text-left transition-colors hover:bg-fill"
-              onClick={() => {
-                void invoke("open_feedback_page").catch((err) => {
-                  console.error("Failed to open feedback page:", err);
-                });
-              }}
-            >
-              <span className="min-w-0 flex-1 text-body text-label">버그 제보 · 기능 제안</span>
-              <Icon name="external-link" size={15} className="shrink-0 text-label-3" />
-            </button>
-          </SettingsSection>
-        </div>
-
-        {/* Advanced AI settings */}
-        {advanced && (
-          <div
-            ref={advancedPanel}
-            className="animate-fade-in grid scroll-mt-4 grid-cols-1 items-start gap-x-6 gap-y-5 md:col-span-2 md:grid-cols-2"
-          >
-            <div className="min-w-0 space-y-3">
-              <div className="flex flex-wrap items-center gap-x-3 px-1">
-                <h2 className="text-sub font-semibold text-label-2">서비스 연결</h2>
-                <span className="text-caption text-label-2">URL은 Gateway에서만 수정합니다.</span>
-                <Button size="sm" variant="plain" className="-my-[3px] ml-auto" onClick={() => setAdvanced(null)}>
-                  접기
-                </Button>
-              </div>
-
-              {settings.aiProviderConfigs.map((provider) => {
-                const publicAccount = `provider:${provider.id}`;
-                const connection = providerConnection(provider);
-                const connectionOptions: { value: ProviderConnection; label: string }[] = [
-                  { value: "public", label: "Public" },
-                  { value: "custom", label: "Gateway" },
-                ];
-                if (provider.providerKind === "openai") {
-                  connectionOptions.push({ value: "chatgpt", label: "ChatGPT" });
-                }
-                return (
-                  <div
-                    key={provider.id}
-                    ref={advanced.account === publicAccount ? keyGroup : undefined}
-                    className="form-group"
-                  >
-                    <SettingsRow
-                      title={providerLabel(provider.providerKind)}
-                      description={{
-                        chatgpt: "ChatGPT 로그인 사용 (API 키 불필요)",
-                        custom: "Gateway URL 사용",
-                        public: "Public API 사용",
-                      }[connection]}
-                    >
-                      <Segmented<ProviderConnection>
-                        ariaLabel={`${providerLabel(provider.providerKind)} 연결 방식`}
-                        value={connection}
-                        disabled={isLoading}
-                        options={connectionOptions}
-                        onChange={(mode) => handleProviderConnectionChange(provider.id, mode)}
-                      />
-                    </SettingsRow>
-
-                    {connection === "chatgpt" && <ChatGptLogin />}
-                    {connection === "custom" && (
-                      <div className="form-row">
-                        <input
-                          type="url"
-                          aria-label={`${providerLabel(provider.providerKind)} 엔드포인트 URL`}
-                          value={providerBaseUrls[provider.id] ?? provider.baseUrl}
-                          onChange={(e) => setProviderBaseUrls((current) => ({
-                            ...current,
-                            [provider.id]: e.target.value,
-                          }))}
-                          onBlur={() => handleProviderBaseUrlSave(provider.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.currentTarget.blur();
-                            }
-                          }}
-                          placeholder={PROVIDER_DEFAULT_ENDPOINTS[provider.providerKind]}
-                          className="field field-sm min-w-0 flex-1"
-                          disabled={isLoading}
-                        />
-                        <Button
-                          size="sm"
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => handleProviderBaseUrlReset(provider.id, provider.providerKind)}
-                          disabled={isLoading}
-                        >
-                          기본값
-                        </Button>
-                      </div>
-                    )}
-
-                    {connection === "public" && (
-                      <div className="form-row">
-                        <ApiKeyInput
-                          account={publicAccount}
-                          hasApiKey={aiApiKeyStatus[publicAccount]?.exists ?? false}
-                          label={`${providerLabel(provider.providerKind)} API 키`}
-                          description="Public API 호출에 사용됩니다."
-                        />
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {activeGatewayProviders.length > 0 && (
-                <div
-                  ref={advanced.account === CUSTOM_ENDPOINT_API_KEY_ACCOUNT ? keyGroup : undefined}
-                  className="form-group"
-                >
-                  <div className="form-row">
-                    <ApiKeyInput
-                      account={CUSTOM_ENDPOINT_API_KEY_ACCOUNT}
-                      hasApiKey={customKeyReady}
-                      label="Gateway 공통 API 키"
-                      description="Gateway로 연결한 서비스가 함께 사용합니다."
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="min-w-0 space-y-3">
-              <h2 className="px-1 text-sub font-semibold text-label-2">모델 관리</h2>
-
-              <div className="form-group">
-                <div className="form-row">
-                  <Select
-                    aria-label="새 모델의 Provider"
-                    block
-                    value={newModelProviderId}
-                    onChange={(e) => setNewModelProviderId(e.target.value)}
-                    disabled={isLoading}
-                  >
-                    {settings.aiProviderConfigs.map((provider) => (
-                      <option key={provider.id} value={provider.id}>
-                        {providerLabel(provider.providerKind)}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div className="form-row">
-                  <input
-                    value={newModelDisplayName}
-                    onChange={(e) => setNewModelDisplayName(e.target.value)}
-                    placeholder="표시 이름"
-                    aria-label="표시 이름"
-                    className="field field-sm"
-                    disabled={isLoading}
-                  />
-                </div>
-                <div className="form-row">
-                  <input
-                    value={newModelId}
-                    onChange={(e) => setNewModelId(e.target.value)}
-                    placeholder="model id"
-                    aria-label="model id"
-                    className="field field-sm min-w-0 flex-1"
-                    disabled={isLoading}
-                  />
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={handleAddModelProfile}
-                    disabled={isLoading || !newModelDisplayName.trim() || !newModelId.trim()}
-                  >
-                    추가
-                  </Button>
-                </div>
-              </div>
-
-              <div className="form-group max-h-64 overflow-y-auto">
-                {settings.aiModelProfiles.map((model) => {
-                  const isPreferred = model.id === preferredModelId;
-                  const isEditing = editingModelId === model.id;
-                  return isEditing ? (
-                    <div key={model.id} className="form-row flex-col items-stretch gap-2">
-                      <Select
-                        aria-label="Provider"
-                        block
-                        value={editModelProviderId}
-                        onChange={(e) => setEditModelProviderId(e.target.value)}
-                        disabled={isLoading}
-                      >
-                        {settings.aiProviderConfigs.map((provider) => (
-                          <option key={provider.id} value={provider.id}>
-                            {providerLabel(provider.providerKind)}
-                          </option>
-                        ))}
-                      </Select>
-                      <input
-                        value={editModelDisplayName}
-                        onChange={(e) => setEditModelDisplayName(e.target.value)}
-                        aria-label="표시 이름"
-                        className="field field-sm"
-                        disabled={isLoading}
-                      />
-                      <input
-                        value={editModelId}
-                        onChange={(e) => setEditModelId(e.target.value)}
-                        aria-label="model id"
-                        className="field field-sm"
-                        disabled={isLoading}
-                      />
-                      <div className="flex justify-end gap-1.5">
-                        <Button size="sm" variant="plain" onClick={cancelEditModelProfile} disabled={isLoading}>
-                          취소
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          onClick={() => handleUpdateModelProfile(model)}
-                          disabled={isLoading || !editModelDisplayName.trim() || !editModelId.trim()}
-                        >
-                          저장
-                        </Button>
-                      </div>
-                    </div>
-                  ) : (
-                    <SettingsRow
-                      key={model.id}
-                      title={formatModelProfileOption(model, settings.aiProviderConfigs, preferredModelId)}
-                      description={model.modelId}
-                    >
-                      <Button
-                        size="sm"
-                        variant="plain"
-                        onClick={() => beginEditModelProfile(model)}
-                        disabled={isLoading}
-                      >
-                        수정
-                      </Button>
-                      {!isPreferred && (
-                        <Button
-                          size="sm"
-                          variant="plain"
-                          className="hover:!text-red-fg"
-                          onClick={() => deleteAiModelProfile(model.id)}
-                          disabled={isLoading}
-                        >
-                          삭제
-                        </Button>
-                      )}
-                    </SettingsRow>
-                  );
-                })}
-              </div>
-            </div>
           </div>
+        )}
+        {settings && page === "access" && (
+          <>
+            <div className="form-group">
+              {access && (
+                <SettingsRow
+                  title={access.paneName}
+                  description={access.restartRequired
+                    ? "권한이 허용됐지만 단축키를 시작하지 못했습니다."
+                    : "macOS 접근성 권한"}
+                >
+                  {access.granted ? (
+                    <Badge tone="green" icon="check">허용됨</Badge>
+                  ) : (
+                    <Badge tone="orange">{access.granted === false ? "필요" : "확인 필요"}</Badge>
+                  )}
+                  {access.restartRequired ? (
+                    <Button size="sm" variant="primary" onClick={access.restart}>TransClip 재시작</Button>
+                  ) : access.granted === false ? (
+                    <Button size="sm" variant="primary" loading={access.opening} onClick={access.open}>
+                      시스템 설정에서 허용
+                    </Button>
+                  ) : (
+                    <Button size="sm" onClick={access.refresh}>새로고침</Button>
+                  )}
+                </SettingsRow>
+              )}
+              <SliderRow
+                title="단축키 감지"
+                valueLabel={`${settings.doublePressInterval}ms`}
+                description="⌘C를 두 번 누를 때 허용하는 최대 간격입니다."
+                min={200}
+                max={1000}
+                step={50}
+                value={settings.doublePressInterval}
+                onChange={handleDoublePressIntervalChange}
+                disabled={isLoading}
+              />
+            </div>
+            {access?.error && <p role="alert" className="text-sub text-red-fg">{access.error}</p>}
+          </>
+        )}
+        {page === "general" && (
+          <>
+            <SettingsSection title="업데이트">
+              <UpdatePanel />
+            </SettingsSection>
+            <div className="form-group">
+              {settings && <SettingsRow
+                title="로그인 시 시작"
+                description="macOS 로그인 후 TransClip을 자동으로 실행합니다."
+              >
+                <Switch
+                  checked={settings.launchAtLogin}
+                  onChange={handleLaunchAtLoginChange}
+                  disabled={isLoading}
+                  label="로그인 시 시작"
+                />
+              </SettingsRow>}
+              <button
+                type="button"
+                className="form-row w-full text-left transition-colors hover:bg-fill"
+                onClick={() => {
+                  void invoke("open_feedback_page").catch((err) => {
+                    console.error("Failed to open feedback page:", err);
+                  });
+                }}
+              >
+                <span className="min-w-0 flex-1 text-body text-label">버그 제보 · 기능 제안</span>
+                <Icon name="external-link" size={15} className="shrink-0 text-label-3" />
+              </button>
+            </div>
+          </>
         )}
       </div>
     </div>
@@ -838,6 +197,31 @@ function SettingsSection({ title, footer, children }: SettingsSectionProps) {
       <div className="form-group">{children}</div>
       {footer && <p className="mt-1.5 space-y-0.5 px-1 text-caption text-label-2">{footer}</p>}
     </section>
+  );
+}
+
+function ImageSettingsRow() {
+  const { settings, update, busy, error } = useImageSettings();
+  const [confirm, setConfirm] = useState(false);
+  return (
+    <>
+      <SettingsRow title="이미지 기록" description="복사한 이미지와 스크린샷을 이 Mac에 저장합니다. 꺼도 기존 기록은 남습니다.">
+        <Switch checked={!!settings?.enabled} disabled={busy || !settings} label="이미지 기록" onChange={update} />
+      </SettingsRow>
+      {!!settings?.count && (
+        <SettingsRow title={`이미지 ${settings.count}개`} description={`${(settings.bytes / 1048576).toFixed(1)} / 500 MiB`}>
+          <Button tone="red" size="sm" disabled={busy} onClick={() => setConfirm(true)}>이미지 기록 삭제</Button>
+        </SettingsRow>
+      )}
+      {error && <p role="alert" className="text-sub text-red-fg">{error}</p>}
+      <Modal isOpen={confirm} onClose={() => setConfirm(false)} title="이미지 기록을 삭제할까요?">
+        <p className="mb-4 text-body text-label-2">고정한 이미지를 포함해 이미지 {settings?.count}개가 삭제됩니다. 텍스트 기록은 유지됩니다.</p>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => setConfirm(false)}>취소</Button>
+          <Button tone="red" variant="primary" onClick={() => { setConfirm(false); void update(); }}>모두 삭제</Button>
+        </div>
+      </Modal>
+    </>
   );
 }
 

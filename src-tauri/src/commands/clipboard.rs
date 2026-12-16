@@ -1,7 +1,8 @@
 #![allow(unexpected_cfgs, deprecated)]
 
+use crate::pasteboard;
 use crate::AppState;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 use super::types::{
     ClearHistoryResponse, ClipboardHistoryResponse, ClipboardItemResponse, DeleteResponse,
@@ -20,6 +21,9 @@ static PREVIOUS_APP_BUNDLE_ID: Mutex<Option<String>> = Mutex::new(None);
 /// Called from hotkey handlers before showing the TransClip popup.
 #[cfg(target_os = "macos")]
 pub fn save_frontmost_app() {
+    if let Ok(mut prev) = PREVIOUS_APP_BUNDLE_ID.lock() {
+        *prev = None;
+    }
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
     use std::ffi::CStr;
@@ -62,26 +66,204 @@ fn get_previous_app_bundle_id() -> Option<String> {
     }
 }
 
+#[derive(serde::Serialize)]
+pub struct ImageSettings {
+    enabled: bool,
+    count: i64,
+    bytes: i64,
+}
+
+#[tauri::command]
+pub async fn get_image_settings(state: State<'_, AppState>) -> Result<ImageSettings, String> {
+    let enabled = state.db.images_enabled().await.map_err(|e| e.to_string())?;
+    let (count, bytes) = sqlx::query_as(
+        "SELECT count(*), coalesce(sum(length(png)+length(thumbnail)),0) FROM clipboard_images",
+    )
+    .fetch_one(&state.db.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(ImageSettings {
+        enabled,
+        count,
+        bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn take_capture_notice(
+    state: State<'_, AppState>,
+) -> Result<Option<&'static str>, String> {
+    Ok(state.capture.lock().await.notice.take())
+}
+
+#[tauri::command]
+pub async fn set_image_capture(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let mut guard = state.capture.lock().await;
+    sqlx::query("UPDATE user_settings SET capture_images=? WHERE id='default'")
+        .bind(enabled)
+        .execute(&state.db.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    guard.reset();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_image_history(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    expected_count: i64,
+) -> Result<(), String> {
+    let mut guard = state.capture.lock().await;
+    let mut tx = state
+        .db
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM clipboard_images")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    if count != expected_count {
+        return Err("이미지 개수가 바뀌었습니다. 다시 확인해 주세요.".into());
+    }
+    sqlx::query("DELETE FROM clipboard_items WHERE kind='image'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    guard.reset();
+    let _ = app.emit("clipboard_changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_clip_image(
+    state: State<'_, AppState>,
+    id: String,
+    preview: bool,
+    regenerate: bool,
+) -> Result<tauri::ipc::Response, String> {
+    if !preview && !regenerate {
+        let bytes = state
+            .db
+            .image_data(&id, true)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(tauri::ipc::Response::new(bytes));
+    }
+    let png = state
+        .db
+        .image_data(&id, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        pasteboard::preview(&png, if preview { 2048 } else { 480 })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if regenerate && !preview {
+        sqlx::query("UPDATE clipboard_images SET thumbnail=? WHERE clip_id=?")
+            .bind(&bytes)
+            .bind(id)
+            .execute(&state.db.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn copy_clip_image(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    paste: bool,
+) -> Result<(), String> {
+    let before_copy = pasteboard::change_count();
+    let count = {
+        let mut guard = state.capture.lock().await;
+        let png = state
+            .db
+            .image_data(&id, false)
+            .await
+            .map_err(|_| "이미지를 찾을 수 없습니다.")?;
+        let count = tokio::task::spawn_blocking(move || pasteboard::copy(&png, before_copy))
+            .await
+            .map_err(|_| "이미지를 복사하지 못했습니다.")??;
+        guard.skip_count = Some(count);
+        if state.db.update_clipboard_item_timestamp(&id).await.is_ok() {
+            let _ = app.emit("clipboard_changed", ());
+        }
+        count
+    };
+    if !paste {
+        return Ok(());
+    }
+
+    paste_current_clip(
+        &app,
+        &state.db,
+        count,
+        "이미지는 복사됐습니다. 원하는 앱에서 ⌘V를 눌러 주세요.",
+    )
+    .await
+}
+
+// Never paste into whatever app happens to be active after decryption/decoding.
+async fn paste_current_clip(
+    app: &tauri::AppHandle,
+    db: &crate::database::Database,
+    count: i64,
+    manual: &'static str,
+) -> Result<(), String> {
+    let target = get_previous_app_bundle_id().ok_or(manual)?;
+    let delay = db
+        .get_settings()
+        .await
+        .map(|s| s.paste_delay_ms)
+        .unwrap_or(200)
+        .clamp(50, 500);
+    let window = app.get_webview_window("main").ok_or(manual)?;
+    window.hide().map_err(|_| manual)?;
+    if let Some(pid) = pasteboard::activate(&target) {
+        tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+        if pasteboard::paste(pid, count) {
+            let _ = app.emit("history_hidden", ());
+            return Ok(());
+        }
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+    if pasteboard::change_count() == count {
+        Err(manual.into())
+    } else {
+        Err("클립보드가 바뀌어 붙여넣기를 중단했습니다.".into())
+    }
+}
+
 #[tauri::command]
 pub async fn get_clipboard_history(
     state: State<'_, AppState>,
     limit: Option<i32>,
     offset: Option<i32>,
     search_query: Option<String>,
+    kind: Option<String>,
 ) -> Result<ClipboardHistoryResponse, String> {
     let db = &state.db;
-    let limit = limit.unwrap_or(50).min(200);
-    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let offset = offset.unwrap_or(0).max(0);
 
     let (items, total) = db
-        .get_clipboard_history(limit, offset, search_query.as_deref())
+        .get_clipboard_history(limit, offset, search_query.as_deref(), kind.as_deref())
         .await
         .map_err(|e| e.to_string())?;
 
     Ok(ClipboardHistoryResponse {
         items: items.into_iter().map(ClipboardItemResponse::from).collect(),
         total,
-        has_more: (offset + limit) < total as i32,
+        has_more: i64::from(offset) + i64::from(limit) < total,
     })
 }
 
@@ -91,12 +273,14 @@ pub async fn delete_clipboard_item(
     id: String,
 ) -> Result<DeleteResponse, String> {
     let db = &state.db;
+    let mut guard = state.capture.lock().await;
     let deleted = db
         .delete_clipboard_item(&id)
         .await
         .map_err(|e| e.to_string())?;
 
     if deleted {
+        guard.reset();
         Ok(DeleteResponse {
             success: true,
             error: None,
@@ -161,11 +345,13 @@ pub async fn clear_clipboard_history(
     state: State<'_, AppState>,
 ) -> Result<ClearHistoryResponse, String> {
     let db = &state.db;
+    let mut guard = state.capture.lock().await;
     let deleted_count = db
         .clear_all_clipboard_items()
         .await
         .map_err(|e| e.to_string())?;
 
+    guard.reset();
     Ok(ClearHistoryResponse {
         success: true,
         deleted_count,
@@ -186,6 +372,20 @@ pub async fn create_clipboard_item(
 
     if content.len() > 50000 {
         return Err("Content is too long (max 50000 characters)".to_string());
+    }
+
+    if let Some(label) = crate::protected_clips::label(&content) {
+        let id = state
+            .db
+            .capture_protected(
+                &content,
+                label,
+                None,
+                &chrono::Utc::now().to_rfc3339(),
+                false,
+            )
+            .await?;
+        return get_clipboard_item(state, id).await;
     }
 
     // Generate content preview (first 100 chars, UTF-8 safe)
@@ -230,6 +430,11 @@ pub async fn update_clipboard_item(
         return Err("Content is too long (max 50000 characters)".to_string());
     }
 
+    if let Some(label) = crate::protected_clips::label(&content) {
+        state.db.protect_text(&id, &content, label).await?;
+        return get_clipboard_item(state, id).await;
+    }
+
     // Generate content preview (first 100 chars, UTF-8 safe)
     let content_preview = {
         let char_count = content.chars().count();
@@ -253,6 +458,42 @@ pub async fn update_clipboard_item(
 
     item.map(ClipboardItemResponse::from)
         .ok_or_else(|| "Clipboard item not found".to_string())
+}
+
+#[tauri::command]
+pub async fn copy_protected_clip(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    paste: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("메인 창에서만 복사할 수 있습니다.".into());
+    }
+    let before_copy = pasteboard::change_count();
+    let count = {
+        let mut guard = state.capture.lock().await;
+        let text = zeroize::Zeroizing::new(state.db.open_protected_clip(&id).await?);
+        let count =
+            tokio::task::spawn_blocking(move || pasteboard::copy_protected(&text, before_copy))
+                .await
+                .map_err(|_| "보호된 기록을 복사하지 못했습니다.")??;
+        guard.skip_count = Some(count);
+        if state.db.update_clipboard_item_timestamp(&id).await.is_ok() {
+            let _ = window.emit("clipboard_changed", ());
+        }
+        count
+    };
+    if paste {
+        paste_current_clip(
+            window.app_handle(),
+            &state.db,
+            count,
+            "보호된 기록을 복사했습니다. 원하는 앱에서 ⌘V를 눌러 주세요.",
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -328,12 +569,6 @@ fn restore_on_paste_failure(result: &Result<PasteResponse, String>, restore: imp
 
 #[tauri::command]
 pub async fn paste_text(state: State<'_, AppState>, text: String) -> Result<PasteResponse, String> {
-    let text_preview: String = text.chars().take(50).collect();
-    log::info!(
-        "paste_text: Setting clipboard with text: '{}'",
-        text_preview
-    );
-
     // Get paste delay from settings
     let paste_delay_ms = {
         let db = &state.db;
@@ -350,7 +585,7 @@ pub async fn paste_text(state: State<'_, AppState>, text: String) -> Result<Past
     );
 
     // First set the clipboard (native NSPasteboard)
-    set_clipboard(text.clone()).await?;
+    set_clipboard(text).await?;
     log::info!("paste_text: Clipboard set successfully");
 
     // Wait for clipboard to be fully committed

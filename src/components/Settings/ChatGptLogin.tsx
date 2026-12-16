@@ -2,8 +2,9 @@ import { useSettingsStore } from "@/store";
 import { Badge, Button, Spinner } from "@/components/common";
 
 /** Sign-in controls for OpenAI's "Sign in with ChatGPT" connection mode. */
-export function ChatGptLogin() {
+export function ChatGptLogin({ onConnected }: { onConnected?: () => Promise<void> }) {
   const {
+    isLoading,
     chatgptStatus,
     isChatgptLoginPending,
     chatgptError,
@@ -37,11 +38,11 @@ export function ChatGptLogin() {
               <span className="truncate text-caption text-label-2">{chatgptStatus.email}</span>
             )}
           </div>
-          <p className="mt-0.5 text-caption text-label-3">
-            ChatGPT 플랜으로 번역합니다. API 키가 필요 없습니다.
+          <p className="mt-0.5 text-sub text-label-2">
+            API 키 없이 사용할 수 있습니다.
           </p>
         </div>
-        <Button size="sm" onClick={() => void logoutChatgpt()}>
+        <Button size="sm" disabled={isLoading} onClick={() => void logoutChatgpt()}>
           로그아웃
         </Button>
       </>
@@ -56,11 +57,13 @@ export function ChatGptLogin() {
               로그인 만료
             </Badge>
           )}
-          <p className="text-caption text-label-3">
-            ChatGPT 계정으로 로그인하면 API 키 없이 플랜 사용량으로 번역합니다.
+          <p className="text-sub text-label-2">
+            브라우저에서 로그인한 뒤 이 창으로 돌아오세요.
           </p>
         </div>
-        <Button size="sm" variant="primary" onClick={() => void loginChatgpt()}>
+        <Button variant="primary" disabled={isLoading} onClick={async () => {
+          if (await loginChatgpt()) await onConnected?.();
+        }}>
           {expired ? "다시 로그인" : "ChatGPT로 로그인"}
         </Button>
       </>
@@ -69,10 +72,10 @@ export function ChatGptLogin() {
 
   return (
     <>
-      <div className="form-row">{body}</div>
+      <div className="form-row min-h-[60px]">{body}</div>
       {chatgptError && !isChatgptLoginPending && (
         <div className="form-row">
-          <p className="text-caption text-red-fg">{chatgptError}</p>
+          <p role="alert" className="text-caption text-red-fg">{chatgptError}</p>
         </div>
       )}
     </>

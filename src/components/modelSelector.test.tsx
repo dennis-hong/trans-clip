@@ -48,7 +48,6 @@ vi.mock("@/hooks/usePolishStream", () => ({
 function makeSettings(preferredModelProfileId: string): UserSettings {
   return {
     maxHistoryCount: 50,
-    preferredModel: preferredModelProfileId.replace("anthropic:", ""),
     preferredModelProfileId,
     autoDetectLanguage: true,
     doublePressInterval: 500,
@@ -57,14 +56,11 @@ function makeSettings(preferredModelProfileId: string): UserSettings {
     popupPosition: "cursor",
     launchAtLogin: false,
     pasteDelayMs: 120,
-    anthropicBaseUrl: "https://api.anthropic.com/v1",
     aiProviderConfigs: [
       {
         id: "anthropic",
         displayName: "Anthropic",
         providerKind: "anthropic",
-        endpointMode: "public",
-        baseUrl: "https://api.anthropic.com/v1",
         authScheme: "x_api_key",
         enabled: true,
       },
@@ -113,7 +109,6 @@ describe("popup model selectors", () => {
 
     useSettingsStore.setState({
       settings: makeSettings("anthropic:claude-haiku-4-5-20251001"),
-      apiKeyStatus: null,
       aiApiKeyStatus: {},
       isLoading: false,
       error: null,

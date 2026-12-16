@@ -5,19 +5,31 @@
 /**
  * 클립보드에 복사된 개별 항목
  */
-export interface ClipboardItem {
+interface ClipBase {
   id: string;
+  copiedAt: string;
+  sourceApp?: string | null;
+  isPinned: boolean;
+}
+
+export interface TextClip extends ClipBase {
+  kind: "text";
+  protected?: boolean;
   content: string;
   contentPreview: string;
-  copiedAt: string; // ISO 8601 format
-  sourceApp?: string;
-  isPinned: boolean;
-  metadata?: {
-    characterCount: number;
-    wordCount: number;
-  };
-  updatedAt?: string; // 편집된 경우에만 값 존재
+  metadata?: { characterCount: number; wordCount: number } | null;
+  updatedAt?: string | null;
 }
+
+export interface ImageClip extends ClipBase {
+  kind: "image";
+  width: number;
+  height: number;
+  imageSize: number;
+}
+
+export type ClipboardItem = TextClip | ImageClip;
+export type ClipFilter = "all" | ClipboardItem["kind"];
 
 /**
  * 사용자 정의 번역 용어 사전 항목
@@ -54,8 +66,8 @@ export interface Translation {
  * 사용자 설정
  */
 export interface UserSettings {
+  needsAiReconnect?: boolean;
   maxHistoryCount: number;
-  preferredModel: string;
   preferredModelProfileId?: string | null;
   autoDetectLanguage: boolean;
   doublePressInterval: number;
@@ -64,7 +76,6 @@ export interface UserSettings {
   popupPosition: PopupPosition;
   launchAtLogin: boolean;
   pasteDelayMs: number;
-  anthropicBaseUrl: string;
   aiProviderConfigs: AiProviderConfig[];
   aiModelProfiles: AiModelProfile[];
 }
@@ -77,7 +88,7 @@ export type Language = "ko" | "en";
 export type ModelProfileId = string;
 export type PopupPosition = "cursor" | "center" | "top-right";
 export type ProviderKind = "anthropic" | "openai" | "google";
-export type EndpointMode = "public" | "custom";
+export type AiMethod = "chatgpt" | "apiKey";
 /** `chatgpt_oauth` = OpenAI "Sign in with ChatGPT" (no API key). */
 export type AuthScheme = "bearer" | "x_api_key" | "x_goog_api_key" | "chatgpt_oauth";
 
@@ -91,8 +102,6 @@ export interface AiProviderConfig {
   id: string;
   displayName: string;
   providerKind: ProviderKind;
-  endpointMode: EndpointMode;
-  baseUrl: string;
   authScheme: AuthScheme;
   enabled: boolean;
 }
@@ -112,24 +121,6 @@ export interface AiModelProfile {
  * 기본 모델 프로필
  */
 export const DEFAULT_MODEL_PROFILE_ID = "anthropic:claude-haiku-5-5";
-export const CUSTOM_ENDPOINT_API_KEY_ACCOUNT = "custom-endpoint";
-
-export const PROVIDER_DEFAULT_AUTH_SCHEMES: Record<ProviderKind, AuthScheme> = {
-  anthropic: "x_api_key",
-  openai: "bearer",
-  google: "x_goog_api_key",
-};
-
-export function usesChatGptLogin(provider: Pick<AiProviderConfig, "authScheme">) {
-  return provider.authScheme === "chatgpt_oauth";
-}
-
-export const PROVIDER_DEFAULT_ENDPOINTS: Record<ProviderKind, string> = {
-  anthropic: "https://api.anthropic.com/v1",
-  openai: "https://api.openai.com/v1",
-  google: "https://generativelanguage.googleapis.com/v1beta",
-};
-
 export function providerLabel(providerKind: ProviderKind) {
   switch (providerKind) {
     case "anthropic":
@@ -147,7 +138,9 @@ export function formatModelProfileOption(
   defaultProfileId: ModelProfileId = DEFAULT_MODEL_PROFILE_ID
 ) {
   const provider = providers.find((item) => item.id === profile.providerConfigId);
-  const providerName = provider ? providerLabel(provider.providerKind) : profile.providerConfigId;
+  const providerName = provider?.authScheme === "chatgpt_oauth"
+    ? "ChatGPT"
+    : provider ? providerLabel(provider.providerKind) : profile.providerConfigId;
   const suffix = profile.id === defaultProfileId ? " (기본)" : "";
 
   return `${providerName} - ${profile.displayName}${suffix}`;
@@ -279,8 +272,6 @@ export interface GlossaryListResponse {
  */
 export interface ApiKeyStatus {
   exists: boolean;
-  isValid?: boolean;
-  lastValidated?: string;
 }
 
 /**
@@ -288,7 +279,6 @@ export interface ApiKeyStatus {
  */
 export interface SetApiKeyResponse {
   success: boolean;
-  isValid: boolean;
   error?: {
     code: "INVALID_KEY" | "KEYCHAIN_ERROR";
     message: string;
@@ -417,13 +407,7 @@ export type PolishStreamEvent =
 /**
  * 클립보드 변경 이벤트 페이로드
  */
-export interface ClipboardChangedPayload {
-  id: string;
-  content: string;
-  contentPreview: string;
-  copiedAt: string;
-  sourceApp?: string;
-}
+export type ClipboardChangedPayload = null;
 
 /**
  * 더블 복사 감지 이벤트 페이로드 (번역용)

@@ -9,15 +9,8 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use super::{
-    normalize_provider_base_url, stop_reason_error, AiError, AiErrorCode, AiResolvedRequest,
-    AiStreamEvent, AiTextResponse, ProviderKind,
+    stop_reason_error, AiError, AiErrorCode, AiResolvedRequest, AiStreamEvent, AiTextResponse,
 };
-
-fn responses_url(base_url: &str) -> Result<String, AiError> {
-    let normalized = normalize_provider_base_url(ProviderKind::OpenAi, base_url)
-        .map_err(|err| AiError::new(AiErrorCode::InvalidEndpoint, err))?;
-    Ok(format!("{}/responses", normalized.trim_end_matches('/')))
-}
 
 pub fn request_body(resolved: &AiResolvedRequest) -> Value {
     let request = &resolved.request;
@@ -180,7 +173,7 @@ pub async fn stream(
     resolved: AiResolvedRequest,
     mut on_event: impl FnMut(AiStreamEvent),
 ) -> Result<AiTextResponse, AiError> {
-    let url = responses_url(&resolved.provider_config.base_url)?;
+    let url = format!("{}/responses", resolved.provider_config.base_url);
     let response = client
         .post(url)
         .bearer_auth(&resolved.api_key)
@@ -249,6 +242,7 @@ pub async fn complete(
 mod tests {
     use super::*;
     use crate::ai::test_support::{http_response, one_shot_server, resolved_request};
+    use crate::ai::ProviderKind;
 
     fn resolved(model_id: &str, base_url: &str) -> AiResolvedRequest {
         let mut request = resolved_request(ProviderKind::OpenAi, model_id, base_url);
