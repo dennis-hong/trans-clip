@@ -990,7 +990,7 @@ pub async fn set_drawer_mode(
         "collapsed" => 48, // Just header
         "expanded" => preferred_height
             .unwrap_or(280)
-            .clamp(200, (bounds.height as i32).max(200)), // History view (header ~48px + padding ~24px + card 192px)
+            .clamp(200, bounds.height.max(200)), // History view (header ~48px + padding ~24px + card 192px)
         "full" => 450, // Settings/Glossary view
         "popup" => preferred_height
             .unwrap_or(popup_min_height)
