@@ -87,6 +87,40 @@ async function menu() {
   await screen.findByText("TransClip v0.1.30");
 }
 
+it("restores the drawer and reloads history on each Dock reopen after hiding", async () => {
+  await boot();
+  for (const hide of [
+    () => fireEvent.click(button("닫기 (ESC)")),
+    () => handlers.get("history_hidden")!({ payload: {} }),
+  ]) {
+    await act(async () => { hide(); });
+    expect(screen.queryByLabelText("클립보드 히스토리 검색")).toBeNull();
+    call.mockClear();
+    await act(async () => { handlers.get("main_window_reopened")!({ payload: {} }); });
+    expect(screen.getByLabelText("클립보드 히스토리 검색")).toBeVisible();
+    expect(call).toHaveBeenCalledWith("set_drawer_mode", { mode: "expanded" });
+    expect(call.mock.calls.filter(([cmd]) => cmd === "get_clipboard_history")).toHaveLength(1);
+  }
+});
+
+it("recovers on focus without a Dock event and avoids duplicate loads on reopen", async () => {
+  await boot();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByLabelText("클립보드 히스토리 검색")).toBeNull();
+  call.mockClear();
+  await act(async () => { fireEvent.focus(window); });
+  expect(screen.getByLabelText("클립보드 히스토리 검색")).toBeVisible();
+  await act(async () => { handlers.get("main_window_reopened")!({ payload: {} }); });
+  expect(call.mock.calls.filter(([cmd]) => cmd === "get_clipboard_history")).toHaveLength(1);
+});
+
+it("keeps the update screen open when macOS restores an active window", async () => {
+  await menu();
+  await act(async () => { handlers.get("main_window_reopened")!({ payload: {} }); });
+  expect(screen.getByText(update.body)).toBeVisible();
+  expect(call).not.toHaveBeenCalledWith("set_drawer_mode", { mode: "expanded" });
+});
+
 it("opens General from the menu, with the actual release notes and no AI login calls", async () => {
   await menu();
   expect(check).toHaveBeenCalledOnce();

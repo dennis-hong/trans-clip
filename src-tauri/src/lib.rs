@@ -456,10 +456,8 @@ pub fn run() {
             }
         }
         RunEvent::Reopen { .. } => {
-            // Handle dock icon click - show the main window
-            if let Some(window) = app_handle.get_webview_window("main") {
-                hotkey::show_window_at_position(&window);
-            }
+            // Reopening from the Dock should resume the current view, including setup.
+            show_main_window_and_emit(app_handle, "main_window_reopened");
         }
         _ => {}
     });

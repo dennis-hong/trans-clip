@@ -218,6 +218,8 @@ describe("App", () => {
       cmd === "needs_onboarding" ? true : { granted: false, pane: "deviceControl" });
     render(<App />);
     await screen.findByText("TransClip 시작하기");
+    act(() => { emit("main_window_reopened", {}); });
+    expect(screen.getByText("TransClip 시작하기")).toBeVisible();
     act(() => { emit("open_settings", {}); });
     fireEvent.click(await screen.findByTestId("drawer-close"));
     await waitFor(() => expect(hideMock).toHaveBeenCalledOnce());
@@ -259,6 +261,7 @@ describe("App", () => {
     });
 
     expect(await screen.findByTestId("translation-popup")).toBeInTheDocument();
+    act(() => { emit("main_window_reopened", {}); });
     expect(screen.getByText("hello")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("translation-close"));

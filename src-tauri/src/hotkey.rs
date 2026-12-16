@@ -125,6 +125,10 @@ pub fn show_window_at_position(window: &tauri::WebviewWindow) {
         }
     }
 
+    // A miniaturized macOS window cannot take focus until it is restored.
+    if let Err(err) = window.unminimize() {
+        log::warn!("Failed to restore window: {}", err);
+    }
     if let Err(err) = window.show() {
         log::warn!("Failed to show window: {}", err);
     }
@@ -483,17 +487,15 @@ mod macos {
     fn trigger_show_history() {
         if let Some(app_handle) = APP_HANDLE.get() {
             if let Some(window) = app_handle.get_webview_window("main") {
-                // Check if window is visible - if so, hide it (toggle behavior)
-                if let Ok(is_visible) = window.is_visible() {
-                    if is_visible {
-                        log::info!("Window is visible, hiding it (toggle)");
-                        if let Err(err) = window.hide() {
-                            log::warn!("Failed to hide window during toggle: {}", err);
-                        } else {
-                            let _ = app_handle.emit("history_hidden", ());
-                        }
-                        return;
+                // A minimized window can still report itself as visible.
+                if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                    log::info!("Window is visible, hiding it (toggle)");
+                    if let Err(err) = window.hide() {
+                        log::warn!("Failed to hide window during toggle: {}", err);
+                    } else {
+                        let _ = app_handle.emit("history_hidden", ());
                     }
+                    return;
                 }
             }
 

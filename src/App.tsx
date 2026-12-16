@@ -120,9 +120,18 @@ function App() {
       setSourceText(null);
     });
     const unlistenHidden = listen("history_hidden", () => setPopupMode("hidden"));
+    // Dock reopen can arrive without focus, and restoring a minimized window
+    // can focus the webview without a Dock reopen. Preserve any active view.
+    const restoreHiddenDrawer = () => {
+      setPopupMode((mode) => mode === "hidden" ? "history" : mode);
+    };
+    const unlistenReopen = listen("main_window_reopened", restoreHiddenDrawer);
+    window.addEventListener("focus", restoreHiddenDrawer);
     return () => {
+      window.removeEventListener("focus", restoreHiddenDrawer);
       unlisten.then((fn) => fn());
       unlistenHidden.then((fn) => fn());
+      unlistenReopen.then((fn) => fn());
     };
   }, []);
 
