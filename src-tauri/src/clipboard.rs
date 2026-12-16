@@ -1,4 +1,4 @@
-//! Observe the macOS pasteboard without loading images until the user opts in.
+//! Observe the macOS pasteboard, skipping images when image history is off.
 use crate::database::ClipboardItemRow;
 use crate::image_clips::{FULL, MAX_STORAGE, READ_FAILED};
 use crate::pasteboard::{self, Clip};

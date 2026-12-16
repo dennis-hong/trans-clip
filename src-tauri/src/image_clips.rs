@@ -16,7 +16,7 @@ pub struct ImageClip {
 
 #[derive(Default)]
 pub struct CaptureState {
-    // Serializes the final commit with consent changes and deletions.
+    // Serializes the final commit with capture setting changes and deletions.
     pub generation: u64,
     pub skip_count: Option<i64>,
     pub notice: Option<&'static str>,
@@ -171,6 +171,13 @@ mod tests {
             .unwrap()
     }
 
+    async fn disable_capture(db: &Database) {
+        sqlx::query("UPDATE user_settings SET capture_images=0 WHERE id='default'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn export_reads_the_stored_png_without_changing_history_or_requiring_capture() {
         let db = database().await;
@@ -189,6 +196,7 @@ mod tests {
             .await
             .unwrap();
         let id = &items[0].id;
+        disable_capture(&db).await;
         assert!(!db.images_enabled().await.unwrap());
         let (bytes, date) = db.image_for_export(id).await.unwrap();
         assert_eq!(bytes, original);
@@ -209,7 +217,6 @@ mod tests {
     #[tokio::test]
     async fn filtered_pages_exclude_bytes_and_images_are_not_editable() {
         let db = database().await;
-        assert!(!db.images_enabled().await.unwrap());
         db.create_clipboard_item("memo", "Safari", "Safari", 6, 1)
             .await
             .unwrap();
@@ -320,15 +327,12 @@ mod tests {
         .unwrap();
         pool.close().await;
         let db = Database::new(&path).await.unwrap();
-        assert!(!db.images_enabled().await.unwrap());
-        sqlx::query("UPDATE user_settings SET capture_images=1")
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        assert!(db.images_enabled().await.unwrap());
         assert!(insert(&db, 1, MAX_STORAGE).await);
+        disable_capture(&db).await;
         db.pool.close().await;
         let reopened = Database::new(&path).await.unwrap();
-        assert!(reopened.images_enabled().await.unwrap());
+        assert!(!reopened.images_enabled().await.unwrap());
         let (rows, total) = reopened
             .get_clipboard_history(10, 0, None, None)
             .await

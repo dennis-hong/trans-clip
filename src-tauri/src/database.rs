@@ -285,7 +285,7 @@ impl Database {
                 "onboarding_completed",
             ),
             (
-                "ALTER TABLE user_settings ADD COLUMN capture_images INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE user_settings ADD COLUMN capture_images INTEGER NOT NULL DEFAULT 1",
                 "capture_images",
             ),
             (
@@ -491,10 +491,11 @@ impl Database {
     }
 
     async fn ensure_default_settings(&self) -> Result<(), sqlx::Error> {
-        // Insert default settings if not exists
+        // Older schemas default capture_images to 0. Set it explicitly for new rows only.
         sqlx::query(
             r#"
-            INSERT OR IGNORE INTO user_settings (id, preferred_model, onboarding_completed, last_app_version) VALUES ('default', ?, 0, NULL)
+            INSERT OR IGNORE INTO user_settings (id, preferred_model, onboarding_completed, last_app_version, capture_images)
+            VALUES ('default', ?, 0, NULL, 1)
             "#,
         )
         .bind(DEFAULT_PREFERRED_MODEL)
@@ -1660,6 +1661,7 @@ mod tests {
 
         let settings = db.get_settings().await.expect("should fetch settings");
 
+        assert!(db.images_enabled().await.unwrap());
         assert_eq!(settings.preferred_model, DEFAULT_PREFERRED_MODEL);
         assert_eq!(settings.anthropic_base_url, "https://api.anthropic.com");
 
@@ -1811,6 +1813,7 @@ mod tests {
                 popup_position TEXT NOT NULL DEFAULT 'cursor',
                 launch_at_login INTEGER NOT NULL DEFAULT 0,
                 paste_delay_ms INTEGER NOT NULL DEFAULT 150,
+                capture_images INTEGER NOT NULL DEFAULT 0,
                 api_key TEXT,
                 updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
@@ -1825,6 +1828,7 @@ mod tests {
         let db = Database::new(&path).await.expect("db should initialize");
         let settings = db.get_settings().await.expect("should fetch settings");
 
+        assert!(db.images_enabled().await.unwrap());
         assert_eq!(settings.preferred_model, DEFAULT_PREFERRED_MODEL);
         assert_eq!(settings.anthropic_base_url, "https://api.anthropic.com");
 
@@ -1884,6 +1888,7 @@ mod tests {
             .expect("should fetch anthropic provider")
             .expect("anthropic provider should exist");
 
+        assert!(db.images_enabled().await.unwrap());
         assert_eq!(
             settings.preferred_model_profile_id.as_deref(),
             Some("anthropic:claude-haiku-5-5")

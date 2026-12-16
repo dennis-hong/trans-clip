@@ -225,8 +225,7 @@ describe("DrawerPanel history actions", () => {
       expect(onClose).not.toHaveBeenCalled();
     });
 
-    it("requests opt-in before collecting any images", async () => {
-      let enabled = false;
+    async function openEmptyImageHistory(enabled: boolean) {
       const original = invokeMock.getMockImplementation()!;
       invokeMock.mockImplementation((cmd, args) => {
         if (cmd === "get_clipboard_history" && args.kind === "image") {
@@ -237,7 +236,19 @@ describe("DrawerPanel history actions", () => {
         return original(cmd, args);
       });
       await renderPanel();
-      fireEvent.click(screen.getByRole("button", { name: "이미지" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "이미지" }));
+      });
+    }
+
+    it("shows the screenshot shortcut without an activation prompt when recording is on", async () => {
+      await openEmptyImageHistory(true);
+      await screen.findByText(/화면 일부를 복사/);
+      expect(screen.queryByRole("button", { name: "이미지 기록 켜기" })).toBeNull();
+    });
+
+    it("lets users turn image recording back on from the image filter", async () => {
+      await openEmptyImageHistory(false);
       fireEvent.click(await screen.findByRole("button", { name: "이미지 기록 켜기" }));
       await screen.findByText(/화면 일부를 복사/);
       expect(invokeMock).toHaveBeenCalledWith("set_image_capture", { enabled: true });
