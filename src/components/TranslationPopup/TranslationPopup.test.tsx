@@ -1,4 +1,4 @@
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TranslationPopup } from "./TranslationPopup";
 
@@ -31,12 +31,33 @@ vi.mock("@/store", () => ({
   useSettingsStore: () => ({ settings: null, fetchSettings: vi.fn() }),
 }));
 
-describe("TranslationPopup copy shortcut", () => {
+describe("TranslationPopup", () => {
   beforeEach(() => {
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(undefined);
     streamState.isStreaming = false;
     streamState.fullText = "Pinned items are excluded.";
+  });
+
+  it("identifies both languages and keeps the source editable from the pencil label", () => {
+    render(<TranslationPopup sourceText="고정한 항목" onClose={vi.fn()} />);
+
+    const source = screen.getByRole("textbox", { name: "원문 (한국어)" });
+    expect(screen.getByText("한국어").closest("label")).toHaveAttribute("for", source.id);
+    expect(screen.getByRole("heading", { name: "English" })).toBeVisible();
+    expect(screen.getByRole("status", { name: "번역 결과" })).toHaveTextContent("Pinned items are excluded.");
+    expect(screen.getByRole("button", { name: "메모로 저장" })).toHaveAttribute("title", "메모로 저장");
+  });
+
+  it("shows a back action only for translations opened from history", () => {
+    const onClose = vi.fn();
+    const view = render(<TranslationPopup sourceText="고정한 항목" onClose={onClose} />);
+    expect(screen.queryByRole("button", { name: "뒤로" })).toBeNull();
+    expect(screen.getByRole("button", { name: "닫기 (ESC)" })).toBeEnabled();
+
+    view.rerender(<TranslationPopup sourceText="고정한 항목" fromHistory onClose={onClose} />);
+    fireEvent.click(screen.getByRole("button", { name: "뒤로" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("copies the result and closes on Cmd+Shift+C", async () => {

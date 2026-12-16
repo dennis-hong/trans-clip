@@ -130,12 +130,15 @@ describe("popup model selectors", () => {
     render(<TranslationPopup sourceText="hello" onClose={vi.fn()} />);
 
     const modelSelect = screen.getByDisplayValue("Anthropic - Claude Haiku 5.5 (기본)");
+    expect(modelSelect).toHaveAccessibleName("모델");
+    expect(screen.getByText("Claude Haiku 5.5")).toBeVisible();
     expect(screen.queryByRole("option", { name: "기본값" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "다시 번역" }));
     expect(mocks.translate).toHaveBeenLastCalledWith("hello", undefined);
 
     fireEvent.change(modelSelect, { target: { value: "anthropic:claude-opus-5-5" } });
+    expect(screen.getByText("Claude Opus 5.5")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "다시 번역" }));
     expect(mocks.translate).toHaveBeenLastCalledWith("hello", "anthropic:claude-opus-5-5");
   });

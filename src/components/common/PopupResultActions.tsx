@@ -16,31 +16,40 @@ export function PopupNotice({ message }: { message: string }) {
 export function PopupResultActions({
   actions: { outputText, perform, pasteFailed, isSaved },
   tone = "accent",
+  compact = false,
 }: {
   actions: PopupActions;
   tone?: "accent" | "purple";
+  compact?: boolean;
 }) {
+  const saveLabel = isSaved ? "저장됨!" : "메모로 저장";
+  const secondary = compact ? "plain" : "secondary";
   return (
     <>
       <Button
-        variant={isSaved ? "tinted" : "secondary"}
+        variant={isSaved ? "tinted" : secondary}
         tone={isSaved ? "green" : "accent"}
-        icon={isSaved ? "check" : undefined}
+        icon={isSaved ? "check" : compact ? "square-pencil" : undefined}
+        title={compact ? saveLabel : undefined}
         onClick={() => perform("save")}
         disabled={!outputText || isSaved}
       >
-        {isSaved ? "저장됨!" : "메모로 저장"}
+        <span className={compact ? "sr-only" : undefined} aria-live="polite">{saveLabel}</span>
       </Button>
+      {compact && <span aria-hidden="true" className="h-[18px] w-px bg-separator" />}
       <Button
-        variant={pasteFailed ? "primary" : "secondary"}
+        variant={pasteFailed ? "primary" : secondary}
+        icon={compact ? "copy" : undefined}
         onClick={() => perform("copy")}
         disabled={!outputText}
         title="복사 (⌘+Shift+C)"
       >
         복사
-        <span className="text-micro font-medium opacity-70" aria-hidden="true">
-          ⌘⇧C
-        </span>
+        {!compact && (
+          <span className="text-micro font-medium opacity-70" aria-hidden="true">
+            ⌘⇧C
+          </span>
+        )}
       </Button>
       <Button
         variant={outputText && !pasteFailed ? "primary" : "secondary"}

@@ -319,13 +319,12 @@ function App() {
   if (popupMode === "translate" && sourceText) {
     return (
       <div className="h-screen w-full overflow-hidden bg-transparent">
-        <div className="panel">
-          <TranslationPopup
-            sourceText={sourceText}
-            onClose={handleClosePopup}
-            onPreferredHeightChange={handlePreferredPopupHeightChange}
-          />
-        </div>
+        <TranslationPopup
+          sourceText={sourceText}
+          fromHistory={openedFromHistory}
+          onClose={handleClosePopup}
+          onPreferredHeightChange={handlePreferredPopupHeightChange}
+        />
       </div>
     );
   }
