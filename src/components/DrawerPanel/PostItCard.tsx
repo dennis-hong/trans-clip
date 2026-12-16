@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Button, Icon, IconButton, Kbd } from "@/components/common";
+import { Icon, IconButton, Kbd } from "@/components/common";
 import type { TextClip } from "@/types";
 
 interface PostItCardProps {
@@ -120,16 +120,14 @@ export const PostItCard = memo(function PostItCard({ item, index, color, onCopy,
             />
           )}
           {!item.protected && onEdit && (
-            <Button
-              size="sm"
+            <IconButton
               icon="square-pencil"
-              className="gap-1 px-1.5 text-accent-fg"
+              label="편집"
+              size="sm"
               onClick={(event) => {
                 if (event.detail <= 1) onEdit(item);
               }}
-            >
-              편집
-            </Button>
+            />
           )}
           {showPasteButton && onPaste && (
             <IconButton icon="clipboard" label="붙여넣기" size="sm" onClick={() => onPaste(item)} />

@@ -378,10 +378,12 @@ describe("DrawerPanel history actions", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("opens the editor once without copying or hiding the drawer", async () => {
+  it("opens the editor once from the labeled edit icon without copying or hiding the drawer", async () => {
     const onClose = vi.fn();
     await renderPanel({ onClose });
     const edit = screen.getAllByRole("button", { name: "편집" })[0]!;
+    expect(edit).toHaveAttribute("title", "편집");
+    expect(edit).not.toHaveTextContent("편집");
     fireEvent.click(edit, { detail: 1 });
     fireEvent.click(edit, { detail: 2 });
     fireEvent.doubleClick(edit);
