@@ -90,8 +90,6 @@ interface DrawerPanelProps {
   onPolish?: (text: string) => void;
   openSettingsSignal?: number;
   settingsPage?: "ai" | "general";
-  savedMonitorIndex?: number | null;
-  onMonitorChange?: (index: number) => void;
 }
 
 export function DrawerPanel({
@@ -103,8 +101,6 @@ export function DrawerPanel({
   onPolish,
   openSettingsSignal,
   settingsPage = "ai",
-  savedMonitorIndex,
-  onMonitorChange,
 }: DrawerPanelProps) {
   const [initialPage, setInitialPage] = useState<"ai" | "general">("ai");
   const [currentView, setCurrentView] = useState<DrawerView>("history");
@@ -112,12 +108,12 @@ export function DrawerPanel({
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [toolbarSlot, setToolbarSlot] = useState<HTMLDivElement | null>(null);
-  const [currentMonitorInternal, setCurrentMonitorInternal] = useState(savedMonitorIndex ?? 0);
+  const [currentMonitor, setMonitorIndex] = useState(0);
+  const monitorMove = useRef(0);
   const setCurrentMonitor = useCallback((index: number) => {
-    setCurrentMonitorInternal(index);
-    onMonitorChange?.(index);
-  }, [onMonitorChange]);
-  const currentMonitor = currentMonitorInternal;
+    monitorMove.current++;
+    setMonitorIndex(index);
+  }, []);
   const { handleDragStart } = useWindowDrag({
     onDragEnd: async () => {
       try {
@@ -172,21 +168,36 @@ export function DrawerPanel({
     }).catch(() => {});
   }, []);
 
-  const loadMonitors = useCallback(async () => {
-    try {
-      const result = await invoke<MonitorInfo[]>("get_monitors");
-      setMonitors(result);
-
-      if (savedMonitorIndex != null && savedMonitorIndex < result.length) {
-        setCurrentMonitor(savedMonitorIndex);
-      } else {
-        const currentIdx = await invoke<number>("get_current_monitor_index");
-        setCurrentMonitor(currentIdx);
+  useEffect(() => {
+    if (!active) return;
+    let latestRequest = 0;
+    const refresh = async () => {
+      const request = ++latestRequest;
+      const move = monitorMove.current;
+      try {
+        const result = await invoke<MonitorInfo[]>("get_monitors");
+        if (request !== latestRequest) return;
+        setMonitors(result);
+        // Keep a newer move, but always apply the latest list of buttons.
+        if (move !== monitorMove.current) return;
+        // The laptop can get a new number even when its old index is still valid.
+        const index = result.length > 1 ? await invoke<number>("get_current_monitor_index") : 0;
+        if (request === latestRequest && move === monitorMove.current) {
+          setMonitorIndex(index < result.length ? index : 0);
+        }
+      } catch (err) {
+        console.error("Failed to get monitors:", err);
       }
-    } catch (err) {
-      console.error("Failed to get monitors:", err);
-    }
-  }, [savedMonitorIndex, setCurrentMonitor]);
+    };
+    const unlisten = listen("monitors_changed", refresh);
+    window.addEventListener("focus", refresh);
+    void refresh();
+    return () => {
+      latestRequest++;
+      window.removeEventListener("focus", refresh);
+      unlisten.then((fn) => fn());
+    };
+  }, [active]);
 
   // Cards and number shortcuts always use the same ordering.
   const sortedItems = useMemo(() => [
@@ -223,8 +234,6 @@ export function DrawerPanel({
   }, [active, fetchHistory]);
 
   useEffect(() => {
-    loadMonitors();
-
     // Initialize lastSavedWidth with current window width
     const initWidth = async () => {
       try {
@@ -237,7 +246,7 @@ export function DrawerPanel({
       }
     };
     initWidth();
-  }, [loadMonitors]);
+  }, []);
 
   useEffect(() => {
     return () => {

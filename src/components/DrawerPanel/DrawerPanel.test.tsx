@@ -395,6 +395,79 @@ describe("DrawerPanel history actions", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  describe("display changes", () => {
+    const laptop = { name: "Laptop" };
+    const docked = [{ name: "Left" }, laptop, { name: "Right" }];
+    let displays: typeof docked;
+    let index: number;
+
+    beforeEach(() => {
+      displays = [laptop];
+      index = 0;
+      const original = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((command, args) => {
+        if (command === "get_monitors") return Promise.resolve(displays);
+        if (command === "get_current_monitor_index") return Promise.resolve(index);
+        return original(command, args);
+      });
+    });
+
+    const notify = () => act(async () => {
+      listeners.get("monitors_changed")!({ payload: {} });
+    });
+
+    it("adds and removes both the buttons and shortcuts while the drawer stays open", async () => {
+      await renderPanel();
+      expect(screen.queryByLabelText("모니터 선택")).toBeNull();
+      displays = docked;
+      index = 1;
+      await notify();
+      const selector = within(screen.getByRole("group", { name: "모니터 선택" }));
+      expect(selector.getAllByRole("button")).toHaveLength(3);
+      expect(selector.getByRole("button", { name: "2" })).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(selector.getByRole("button", { name: "1" }));
+      await waitFor(() => expect(selector.getByRole("button", { name: "1" })).toHaveAttribute("aria-pressed", "true"));
+      expect(invokeMock).toHaveBeenCalledWith("move_to_monitor", { monitorIndex: 0, anchor: "bottom" });
+      await act(async () => { fireEvent.keyDown(window, { code: "Digit3", altKey: true }); });
+      expect(invokeMock).toHaveBeenCalledWith("move_to_monitor", { monitorIndex: 2, anchor: "bottom" });
+
+      displays = [laptop];
+      index = 0;
+      await notify();
+      expect(screen.queryByLabelText("모니터 선택")).toBeNull();
+      invokeMock.mockClear();
+      fireEvent.keyDown(window, { code: "Digit3", altKey: true });
+      expect(invokeMock).not.toHaveBeenCalledWith("move_to_monitor", expect.anything());
+    });
+
+    it("reads the new layout on reopen and refreshes the selected number on focus", async () => {
+      const { rerender } = render(<DrawerPanel />);
+      await screen.findByLabelText("클립보드 히스토리 검색");
+      await act(async () => { rerender(<DrawerPanel active={false} />); });
+      expect(listeners.has("monitors_changed")).toBe(false);
+      displays = docked;
+      index = 1;
+      await act(async () => { rerender(<DrawerPanel />); });
+      const selector = within(screen.getByLabelText("모니터 선택"));
+      expect(selector.getByRole("button", { name: "2" })).toHaveAttribute("aria-pressed", "true");
+      index = 2;
+      await act(async () => { fireEvent.focus(window); });
+      expect(selector.getByRole("button", { name: "3" })).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("ignores a late laptop-only response after the hub reconnects", async () => {
+      await renderPanel();
+      let finish!: (result: typeof docked) => void;
+      invokeMock.mockImplementationOnce(() => new Promise<typeof docked>((resolve) => { finish = resolve; }));
+      await notify();
+      displays = docked;
+      index = 1;
+      await notify();
+      await act(async () => { finish([laptop]); });
+      expect(within(screen.getByLabelText("모니터 선택")).getAllByRole("button")).toHaveLength(3);
+    });
+  });
+
   it("switches to a menu for many monitors and keeps permission and close actions", async () => {
     const original = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation((command, args) => command === "get_monitors"

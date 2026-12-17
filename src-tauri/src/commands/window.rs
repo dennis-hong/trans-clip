@@ -531,29 +531,16 @@ pub async fn move_to_monitor(
 #[tauri::command]
 pub async fn get_current_monitor_index(app: tauri::AppHandle) -> Result<usize, String> {
     let window = app.get_webview_window("main").ok_or("Window not found")?;
-    let win_pos = window.outer_position().map_err(|e| e.to_string())?;
-    let win_size = window.outer_size().map_err(|e| e.to_string())?;
-
     let monitors = app.available_monitors().map_err(|e| e.to_string())?;
-
     let sorted_monitors = sort_monitors_by_position(monitors.iter());
 
-    // Find which monitor the window center is on
-    let win_center_x = win_pos.x + win_size.width as i32 / 2;
-    let win_center_y = win_pos.y + win_size.height as i32 / 2;
-
-    for (sorted_index, monitor) in sorted_monitors.iter().enumerate() {
-        let mon_pos = monitor.position();
-        let mon_size = monitor.size();
-
-        if win_center_x >= mon_pos.x
-            && win_center_x < mon_pos.x + mon_size.width as i32
-            && win_center_y >= mon_pos.y
-            && win_center_y < mon_pos.y + mon_size.height as i32
-        {
-            // Update the saved monitor index
-            remember_last_monitor(sorted_index, monitor);
-            return Ok(sorted_index);
+    // Physical pixel bounds can overlap when the displays use different scales.
+    if let Ok(Some(current)) = window.current_monitor() {
+        if let Some(index) = sorted_monitors.iter().position(|monitor| {
+            monitor.position() == current.position() && monitor.size() == current.size()
+        }) {
+            remember_last_monitor(index, sorted_monitors[index]);
+            return Ok(index);
         }
     }
 

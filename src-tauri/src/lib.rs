@@ -4,6 +4,8 @@ mod ai;
 mod clipboard;
 mod commands;
 mod database;
+#[cfg(target_os = "macos")]
+mod display_changes;
 mod hotkey;
 mod image_clips;
 mod keychain;
@@ -317,6 +319,9 @@ pub fn run() {
                 })
             };
 
+            #[cfg(target_os = "macos")]
+            display_changes::start(app_handle.clone());
+
             // Initialize and start hotkey monitoring (Cmd+C+C detection)
             let hotkey_handle = app_handle.clone();
             let hotkey_manager = hotkey::HotkeyManager::new(hotkey_handle, startup_hotkey_interval_ms);
@@ -439,6 +444,8 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
+            #[cfg(target_os = "macos")]
+            display_changes::stop();
             hotkey::stop_hotkey_monitor();
             clipboard::stop_global_monitor();
         }

@@ -23,7 +23,6 @@ function App() {
   const [openedFromHistory, setOpenedFromHistory] = useState(false);
   const [settingsPage, setSettingsPage] = useState<"ai" | "general">("ai");
   const [openSettingsSignal, setOpenSettingsSignal] = useState(0);
-  const [savedMonitorIndex, setSavedMonitorIndex] = useState<number | null>(null);
   const [popupPreferredHeight, setPopupPreferredHeight] = useState<number | null>(null);
   const [isPopupAutoHeightEnabled, setIsPopupAutoHeightEnabled] = useState(true);
   const popupModeRef = useRef<PopupMode>("none");
@@ -381,8 +380,6 @@ function App() {
         onPolish={handlePolishFromHistory}
         openSettingsSignal={openSettingsSignal}
         settingsPage={settingsPage}
-        savedMonitorIndex={savedMonitorIndex}
-        onMonitorChange={setSavedMonitorIndex}
       />
     </div>
   );
