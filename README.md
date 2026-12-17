@@ -2,7 +2,7 @@
 
 복사한 텍스트와 이미지를 보관하고 텍스트를 AI로 번역하거나 다듬을 수 있는 macOS 앱입니다.
 
-![TransClip Screenshot](https://img.shields.io/badge/Platform-macOS-blue) ![Version](https://img.shields.io/badge/Version-0.1.34-green) ![License](https://img.shields.io/badge/License-MIT-yellow)
+![TransClip Screenshot](https://img.shields.io/badge/Platform-macOS-blue) ![Version](https://img.shields.io/badge/Version-0.1.35-green) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
 ## ✨ 주요 기능
 
